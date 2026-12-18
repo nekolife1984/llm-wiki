@@ -1,0 +1,22 @@
+# ローカル環境設定（例示ファイルは追跡可能）
+.env
+.env.*
+!.env.example
+
+# cloneごとのGitHub Project設定
+/.agents/project.local.json
+
+# Pythonのバイトコード・キャッシュ
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+
+# Pythonのローカル仮想環境
+.venv/
+venv/
+env/
+ENV/
