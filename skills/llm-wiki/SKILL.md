@@ -1,7 +1,7 @@
 ---
 name: llm-wiki
-description: "Karpathy の LLM Wiki パターンでナレッジベースを育てるスキル。資料を raw/ に不変で保管し、トピック単位の wiki ページを [[wikilink]] でつないで蓄積する。資料の取り込み（ingest）、wiki への質問（query）、点検（lint）に使う。検証ゲートや候補ステージングを持つ wiki-forge とは別方式で、こちらは LLM が直接ページを育てる軽い方式。"
-argument-hint: "[ingest|query|lint|log] [資料・質問・指定]"
+description: "Karpathy の LLM Wiki パターンでナレッジベースを育てるスキル。資料を copy / reference / extract の3方式で管理し、sources.md で出典を辿れるようにして、トピック単位の wiki ページを [[wikilink]] でつないで蓄積する。資料の取り込み（ingest）、wiki への質問（query）、点検（lint）に使う。厳密なスキーマ検証・候補ステージング・graph生成・検証ゲートを持つ wiki-forge とは別方式で、こちらは LLM が直接ページを育てる軽い方式。"
+argument-hint: "[ingest|query|lint|log] [資料・フォルダ・質問・指定]"
 ---
 
 # llm-wiki
@@ -14,8 +14,11 @@ argument-hint: "[ingest|query|lint|log] [資料・質問・指定]"
 
 ```text
 <ナレッジフォルダ>/
-  raw/            ← 資料そのもの。不変。書き換えない
+  SCHEMA.md       ← この wiki の作法。対象フォルダの目印
+  sources.md      ← 出典台帳（随時更新）
+  raw/            ← copy 方式の資料。不変。書き換えない
     assets/       ← 資料に付随する画像など
+    extracts/     ← 抽出テキスト（作り直せる派生物）
   wiki/           ← LLM が育てるページ群
     index.md      ← 全体目次。LLM が更新する
     log.md        ← 作業ログ。追記のみ
@@ -23,15 +26,18 @@ argument-hint: "[ingest|query|lint|log] [資料・質問・指定]"
     concepts/     ← 概念ページ
     entities/     ← 実体ページ（人・組織・製品など）
     syntheses/    ← 複数資料にまたがる見解・比較・分析
-  SCHEMA.md       ← この wiki の作法（任意。あれば最初に読む）
 ```
 
-置き場はナレッジフォルダ直下の `raw/` と `wiki/` で固定する。
+`SCHEMA.md` と `sources.md` はナレッジフォルダ直下に置く。
+資料を移動するための inbox は設けない。
 別のフォルダを対象にする場合は、そのフォルダを基準に同じ構成で扱う。
 
 ## 基本の作法
 
-- `raw/` の資料は書き換えない。読むだけである。
+- copy した資料とその付随画像は書き換えない。
+  `raw/extracts/` は抽出テキストの置き場で、必要に応じて作り直してよい。
+- copy した資料と抽出テキストのファイル名には台帳IDを付ける（例: `S-001-資料名.md`）。
+- ページの出典には台帳IDを残し、`sources.md` から元のパスや URL を辿れるようにする。
 - ページは資料ごとではなくトピック単位で作る。
   資料1件が複数ページに影響してよく、1ページが複数資料から育ってよい。
 - ページ同士は `[[ページ名]]` の wikilink でつなぐ。
@@ -56,10 +62,28 @@ argument-hint: "[ingest|query|lint|log] [資料・質問・指定]"
 | `lint` | wiki を点検する |
 | `log` | 作業ログを確認する |
 
+## 資料の保管方式
+
+- copy — 小さいテキストや消えやすい Web 資料は `raw/` に保存する。
+  重要で再取得しにくい資料も、原本の保全が必要ならこの方式を選ぶ。
+- reference — 大きいファイル・バイナリ・既に別の場所で管理されている資料は、その場で読み、元のパスや URL を台帳に記録する。
+  参照先が消えると原本を辿れなくなる。
+- extract — PDF・Office 文書・画像などは原本を参照し、抽出テキストだけを `raw/extracts/` に保存する。
+  原本の再取得や再抽出が難しい場合、重要な内容を手元に残すために選ぶ。
+  原本そのものの保全が必要なら copy を選ぶ。
+
+大きさ、バイナリかどうか、既存の管理場所、消えやすさ、重要さ、再取得・再抽出のしやすさを考えて決める。
+重要な資料や消えやすい資料、経緯や過去の主張の根拠を残す必要がある資料は copy または extract を優先する。
+方式の詳細と台帳の形式は [references/workflow.md](references/workflow.md) と [references/format.md](references/format.md) を参照する。
+
 ## 進め方（ingest）
 
-1. 資料を受け取り、`raw/` へ保管する（既にある場合はそのまま使う）。
-   `SCHEMA.md` と `wiki/index.md` があれば読み、既存の構成と作法を把握する。
+1. `SCHEMA.md` を最初に読み、`sources.md` と `wiki/index.md` で既存の資料とページを把握する。
+   フォルダ指定なら資料を移動せず、その場で扱う。
+   本文を読む前に一覧・件数・内訳を提示する。
+   サブフォルダや除外対象を確認し、取り込み先のナレッジフォルダ自身は対象から外す。
+   台帳と照合し、未処理の資料と変更された資料だけを取り込む。
+   保管方式を決め、台帳に未処理として登録し、方式に従って資料を保管する。
 2. 資料を最後まで読み、要点を整理する。
    取り込みの要点（作るページ、更新するページ、矛盾の有無）をユーザーへ短く提示する。
    ユーザーが「おまかせ」「そのまま進めて」と任せている場合は、提示だけして止まらず進めてよい。
@@ -72,6 +96,7 @@ argument-hint: "[ingest|query|lint|log] [資料・質問・指定]"
    ページ一覧に新しいページを足し、要約が変わったページの説明を直す。
 5. 全体の見解が変わる取り込みでは `wiki/overview.md` も見直す。
 6. `wiki/log.md` に追記する。
+   台帳に保管先と取得情報を記録し、統合が完了した資料を取り込み済みにする。
 
 詳細は [references/workflow.md](references/workflow.md) を参照する。
 ページの書き方は [references/format.md](references/format.md) を参照する。
