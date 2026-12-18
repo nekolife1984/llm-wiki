@@ -10,8 +10,8 @@
 - 元の場所: /sample/docs/auth-guide.md
 - 保管先: [raw/S-001-auth-guide.md](raw/S-001-auth-guide.md)
 - 取得日: 2026-12-19
-- サイズ: 334 bytes
-- ハッシュ: SHA-256 99168d6115ad388bd9ca8b5892462d352c5c2f64e4fcbe2f8119d00527c97199
+- サイズ: 465 bytes
+- ハッシュ: SHA-256 f083b505778d96653abc95d5abe34285e99c64ca6817a322b6481a72162c8628
 - 更新日時: 不明
 - 取り込み状態: 取り込み済み
 
