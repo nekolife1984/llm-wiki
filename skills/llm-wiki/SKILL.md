@@ -73,7 +73,7 @@ argument-hint: "[ingest|query|lint|log] [資料・フォルダ・質問・指定
   原本そのものの保全が必要なら copy を選ぶ。
 
 大きさ、バイナリかどうか、既存の管理場所、消えやすさ、重要さ、再取得・再抽出のしやすさを考えて決める。
-重要な資料や消えやすい資料は copy または extract を優先する。
+重要な資料や消えやすい資料、経緯や過去の主張の根拠を残す必要がある資料は copy または extract を優先する。
 方式の詳細と台帳の形式は [references/workflow.md](references/workflow.md) と [references/format.md](references/format.md) を参照する。
 
 ## 進め方（ingest）
