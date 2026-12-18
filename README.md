@@ -13,7 +13,7 @@ skills/llm-wiki/
   SKILL.md              ← スキル本体（init / ingest / query / lint / log）
   references/
     format.md           ← ページ・出典台帳・index・overview の書き方
-    workflow.md         ← 取り込みと点検の詳細
+    workflow.md         ← 取り込み・問い合わせ・点検の詳細
 examples/               ← サンプルのナレッジベース
   SCHEMA.md             ← wiki の作法・対象フォルダの目印
   sources.md            ← 出典台帳
@@ -79,6 +79,12 @@ reference または extract 方式の原本が移動・改名され、同じ版�
 扱う範囲、作るページ・更新するページ、矛盾の有無、読めなかった範囲を提示してから統合します。
 中断時は台帳や log に読了範囲と残りの範囲を記録し、同じIDで再開します。
 手順は [取り込み（ingest）の詳細](skills/llm-wiki/references/workflow.md#取り込みingestの詳細) を参照してください。
+
+query では index から wikilink を辿り、全体像には overview を使います。根拠が足りなければ同義語・別名（`aliases` を含む）・略称・英日表記で全文検索します。
+必要な説明と根拠が揃えば探索を終え、回答にはページ名・台帳ID・分かる範囲の根拠箇所を添えます。矛盾が解消できなければ両論と出典を示します。
+wiki に無いことは推測で補わず、台帳や raw に関係する未取り込みの資料があれば取り込みを案内します。該当する資料もなければ「wiki には無い」と答えます。
+ユーザーが別途依頼した場合を除き、wiki 外の Web 検索で補いません。回答を統合見解として取り込むのもユーザーの指示があるときだけです。
+手順は [問い合わせ（query）の詳細](skills/llm-wiki/references/workflow.md#問い合わせqueryの詳細)、サンプルへの質問と回答例は [回答の引用形式](skills/llm-wiki/references/format.md#回答の引用形式) を参照してください。
 
 lint ではファイル一覧とリンク・出典台帳を照合し、reference 先の不存在やハッシュ不一致は警告として報告します。
 意図的な未作成リンクはページの作成候補として扱います。
