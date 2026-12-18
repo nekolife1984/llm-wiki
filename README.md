@@ -15,6 +15,9 @@ skills/llm-wiki/
     format.md           ← ページ・出典台帳・index・overview の書き方
     workflow.md         ← 取り込み・問い合わせ・点検の詳細
 examples/               ← サンプルのナレッジベース
+  README.md             ← 各場面の案内
+  lint-report.md        ← 点検の報告例（wiki の外）
+  query-examples.md     ← 問い合わせの回答例（wiki の外）
   SCHEMA.md             ← wiki の作法・対象フォルダの目印
   sources.md            ← 出典台帳
   raw/                  ← copy 方式の資料（不変）
@@ -28,6 +31,9 @@ examples/               ← サンプルのナレッジベース
     entities/           ← 実体ページ
     syntheses/          ← 統合見解
 ```
+
+矛盾・版違い・保管方式・孤立ページ・問い合わせの各場面は [サンプルの案内](examples/README.md) から確認できます。
+サンプルはリポジトリ側のみで管理します。
 
 ## 資料の保管
 
