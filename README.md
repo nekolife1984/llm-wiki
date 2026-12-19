@@ -10,7 +10,7 @@ Karpathy の LLM Wiki パターンでナレッジベースを育てるスキル�
 
 ```text
 skills/llm-wiki/
-  SKILL.md              ← スキル本体（init / ingest / query / lint / log）
+  SKILL.md              ← スキル本体（init / ingest / query / lint / log / delete）
   references/
     format.md           ← ページ・出典台帳・index・overview の書き方
     workflow.md         ← 取り込み・問い合わせ・点検の詳細
@@ -69,6 +69,7 @@ copy した資料と抽出テキストには台帳ID付きの名前を付け、�
 - `query <質問>` — index から辿って wiki の中だけで答える
 - `lint` — 機械的な点検（リンク切れ・index 未掲載・孤立・出典IDの不存在など）と内容の点検（矛盾・不足など）を行い、報告する
 - `log` — 作業ログを確認する
+- `delete <対象>` — ページを削除する、資料を取り下げる、個人情報・秘密情報を完全削除する
 
 init では作成するものと既存のものを先に提示し、不足するフォルダと[雛形](skills/llm-wiki/references/format.md#init-の雛形)だけを作ります。
 既存ファイルは上書きせず、異なる構成があれば移行する前に確認します。
@@ -101,6 +102,7 @@ Obsidian 中心なら `link_style: wikilink`、GitHub や通常 Markdown ビュ�
 python3 skills/llm-wiki/scripts/llm_wiki.py init <ナレッジフォルダ> --link-style wikilink
 python3 skills/llm-wiki/scripts/llm_wiki.py next-id <ナレッジフォルダ>
 python3 skills/llm-wiki/scripts/llm_wiki.py ledger-search <ナレッジフォルダ> <検索語>
+python3 skills/llm-wiki/scripts/llm_wiki.py refs <ナレッジフォルダ> <ページ名・台帳ID・資料名>
 python3 skills/llm-wiki/scripts/llm_wiki.py scan <資料フォルダ>
 python3 skills/llm-wiki/scripts/llm_wiki.py manifest <資料フォルダ> --check <マニフェスト>
 ```
@@ -148,3 +150,9 @@ reference 先の不存在、マニフェストのリンク切れやファイル�
 点検は読み取り専用で行い、自動修正や検証ゲートは設けず、直すかどうかはユーザーが決めます。
 点検後は log に結果の要約を追記します（書き込みを伴わない指示があれば省略します）。
 フロントマターは任意で、有無・形式・項目は検証対象にしません。追加のツールの導入は不要です。手順は [点検（lint）の詳細](skills/llm-wiki/references/workflow.md#点検lintの詳細) を参照してください。
+
+削除は種類で扱いを分けます。
+ページ削除は参照元のリンク・index・overview を直して log に残し、資料の取り下げは台帳記録を残して状態を「取り下げ」に変えます。台帳IDは削除も再利用もしません。
+個人情報・秘密情報の完全削除では履歴より完全な消去を優先し、raw・抽出テキスト・マニフェスト・ページ・log・台帳まで検索して洗い出し、消した内容自体は記録に残しません。台帳にはIDと「完全削除済み」の墓標だけを残します。
+参照元の洗い出しは同梱スクリプトの `refs` でも実行できます（読み取り専用で、一致した行の本文は出しません）。自動削除はしません。
+手順は [削除（delete）の詳細](skills/llm-wiki/references/workflow.md#削除deleteの詳細)、流れの例は [削除の手順例](examples/delete-examples.md) を参照してください。

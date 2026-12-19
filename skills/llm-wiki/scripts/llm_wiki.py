@@ -16,7 +16,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
 FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
@@ -839,6 +839,7 @@ def schema_template(link_style: str, theme: str) -> str:
 - 出典は既定では各ページ末尾に台帳IDへのリンクと根拠箇所（節・ページ番号など）を残す。フロントマターは任意とし、フロントマターだけに台帳IDと根拠箇所を残してもよい
 - フォルダ指定の取り込みでは資料を移動せず、マニフェストで変更と未取り込み範囲を照合する。部分取り込みは同じ版のIDで指定範囲の未取り込み部分（指定がなければ残り全て）を取り込む。inbox は設けない
 - ソースコードはコードの地図と意図を残す形で取り込み、コードの転載や関数仕様の写しはしない。秘密情報を含むファイルは読まず記録しない。台帳にはブランチ・対象コミット・取り込み範囲を記録する
+- 削除は種類で分ける。ページ削除は参照を直して記録し、資料の取り下げは台帳記録を残して状態を変え、台帳IDは再利用しない。個人情報・秘密情報の完全削除では内容を記録に残さない
 """
 
 
@@ -930,6 +931,70 @@ def search_ledger(root: Path, query: str) -> list[dict]:
     return hits
 
 
+TEXT_EXTS = {
+    ".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini",
+    ".conf", ".csv", ".tsv", ".html", ".htm", ".xml", "",
+}
+
+
+def find_refs(root: Path, terms: list[str]) -> dict:
+    """検索語への参照を洗い出す（読み取り専用）。
+
+    一致した行の本文は返さない（パスと行番号だけ）。
+    秘密情報を含む名前のファイルは中身を開かず、件数だけを数える。
+    ファイル名自体が検索語に一致する場合はパスを報告する。
+    パーセントエンコードされた表記も探す。
+    """
+    if not root.is_dir():
+        raise ValueError(f"ナレッジフォルダが見つからない: {root}")
+    needles = []
+    for term in terms:
+        term = term.strip()
+        if not term:
+            continue
+        needles.append(term)
+        encoded = quote(term, safe="")
+        if encoded != term:
+            needles.append(encoded)
+    if not needles:
+        raise ValueError("検索語が空")
+    import os
+    import stat as stat_mod
+
+    hits = []
+    skipped_secret = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(root)
+        dirnames[:] = [
+            d for d in sorted(dirnames)
+            if d not in (".git", ".hg", ".svn", "__pycache__")
+            and not (current / d).is_symlink()
+        ]
+        for filename in sorted(filenames):
+            path = current / filename
+            rel_path = rel_dir / filename
+            if path.is_symlink() or not stat_mod.S_ISREG(path.lstat().st_mode):
+                continue
+            filename_match = any(n in str(rel_path) for n in needles)
+            lines: list[int] = []
+            if is_secret_path(rel_path):
+                if not filename_match:
+                    skipped_secret += 1
+                    continue
+            elif path.suffix.lower() in TEXT_EXTS:
+                text = read_text(path)
+                for lineno, line in enumerate(text.splitlines(), 1):
+                    if any(n in line for n in needles):
+                        lines.append(lineno)
+            if filename_match or lines:
+                hits.append({
+                    "path": str(rel_path),
+                    "filename_match": filename_match,
+                    "lines": lines,
+                })
+    return {"hits": hits, "skipped_secret_files": skipped_secret}
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llm_wiki.py", description="llm-wiki 同梱CLI")
@@ -976,6 +1041,11 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("root", help="ナレッジフォルダ")
     p_search.add_argument("query", help="ID・タイトル・元の場所の検索語")
     p_search.add_argument("--json", action="store_true", help="JSONで出力する")
+
+    p_refs = sub.add_parser("refs", help="検索語への参照を洗い出す（読み取り専用、行の本文は出さない）")
+    p_refs.add_argument("root", help="ナレッジフォルダ")
+    p_refs.add_argument("terms", nargs="+", help="ページ名・台帳ID・資料名などの検索語（複数可）")
+    p_refs.add_argument("--json", action="store_true", help="JSONで出力する")
 
     args = parser.parse_args(argv)
     if args.command == "lint":
@@ -1090,6 +1160,29 @@ def main(argv: list[str] | None = None) -> int:
             for hit in hits:
                 print(f"<!-- {hit['ledger']} -->")
                 print(hit["text"])
+        return 0
+    if args.command == "refs":
+        try:
+            result = find_refs(Path(args.root), args.terms)
+        except ValueError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print("# 参照の洗い出し")
+            print()
+            if not result["hits"]:
+                print("- 該当なし")
+            for hit in result["hits"]:
+                parts = []
+                if hit["filename_match"]:
+                    parts.append("ファイル名が一致")
+                if hit["lines"]:
+                    parts.append("行: " + "、".join(str(n) for n in hit["lines"]))
+                print(f"- {hit['path']}（{' / '.join(parts)}）")
+            if result["skipped_secret_files"]:
+                print(f"- 中身を開かなかった秘密情報ファイル: {result['skipped_secret_files']}件（件数のみ）")
         return 0
     return 2
 

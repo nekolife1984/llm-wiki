@@ -19,10 +19,11 @@ wikilink 形式のサンプルである。
 | 作業の経緯 | [ログ](wiki/log.md) — 改訂版で更新したページと、矛盾を併記した理由 |
 | lint | [報告例](lint-report.md) — index にのみ掲載された認証監査ログの孤立、未解決の矛盾、reference 先の不存在など |
 | query | [回答例](query-examples.md) — 根拠がある質問、両論がある質問、コード由来の質問、wiki に無い質問 |
+| delete | [削除の手順例](delete-examples.md) — ページ削除、資料の取り下げ、完全削除の流れ（実際の削除は行っていない） |
 
 分割前後の台帳の書き方は [分割形式](../skills/llm-wiki/references/format.md#台帳の分割形式) を参照する。
 分割後も S-001 から S-007 までの全IDを検索して採番するため、次の新規IDは S-008 になる。
 
-`README.md`・`lint-report.md`・`query-examples.md` は説明・回答・報告のサンプルであり、wiki ページではないため `wiki/` の外に置いている。index や孤立ページの点検対象には含めない。
+`README.md`・`lint-report.md`・`query-examples.md`・`delete-examples.md` は説明・回答・報告・手順のサンプルであり、wiki ページではないため `wiki/` の外に置いている。index や孤立ページの点検対象には含めない。
 
 サンプルはリポジトリ側のみで管理する。スキルの導入先コピーには含めない。

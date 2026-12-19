@@ -123,6 +123,34 @@ class LintTest(unittest.TestCase):
             findings["出典台帳のID不存在・重複・出典リンクの所在不一致"], []
         )
 
+
+    def test_refs_finds_references_without_line_text(self):
+        result = llm_wiki.find_refs(self.base, ["概念A", "S-001"])
+        paths = {h["path"]: h for h in result["hits"]}
+        self.assertIn("wiki/index.md", paths)
+        self.assertIn("wiki/overview.md", paths)
+        self.assertIn("sources.md", paths)
+        self.assertTrue(paths["wiki/concepts/概念A.md"]["filename_match"])
+        self.assertTrue(paths["raw/S-001-a.md"]["filename_match"])
+        # 行の本文は返さない
+        for hit in result["hits"]:
+            self.assertEqual(set(hit), {"path", "filename_match", "lines"})
+        self.assertEqual(result["skipped_secret_files"], 0)
+
+    def test_refs_skips_secret_content_and_finds_encoded(self):
+        write(self.base / ".env", "概念A=秘密の値\n")
+        write(
+            self.base / "wiki/concepts/概念B.md",
+            "# 概念B\n\n[概念A](%E6%A6%82%E5%BF%B5A.md) へのリンク。\n",
+        )
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertNotIn(".env", paths)
+        self.assertEqual(result["skipped_secret_files"], 1)
+        self.assertIn("wiki/concepts/概念B.md", paths)
+        with self.assertRaises(ValueError):
+            llm_wiki.find_refs(self.base, ["  "])
+
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):
             llm_wiki.lint(self.base / "nope")
