@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
@@ -253,6 +254,7 @@ CATEGORIES = [
     "警告（マニフェストのリンク切れ・ファイルの追加や削除）",
     "警告（台帳の分割目安超過）",
     "警告（コード由来ページの鮮度・消えたファイルに由来する記述）",
+    "警告（完全削除済みIDへの参照）",
     "未確認",
 ]
 
@@ -399,6 +401,10 @@ def lint(root: Path) -> dict[str, list[str]]:
                 findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
                     f"{src_rel} {sid} が台帳に無い"
                 )
+            elif any(r.field("取り込み状態").startswith("完全削除済み") for r in recs):
+                findings["警告（完全削除済みIDへの参照）"].append(
+                    f"{src_rel} {sid} は完全削除済みのため出典参照を外す"
+                )
             elif all(r.ledger.resolve() != resolved for r in recs):
                 actual = ", ".join(rel(r.ledger) for r in recs)
                 findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
@@ -470,6 +476,23 @@ def lint(root: Path) -> dict[str, list[str]]:
                         f"{rel(p)} フロントマターの {m.group(1)} が台帳に無い"
                     )
 
+    # 完全削除済みIDへのフロントマター参照
+    purged_ids = {
+        r.sid for r in records if r.field("取り込み状態").startswith("完全削除済み")
+    }
+    if purged_ids:
+        for p in pages:
+            text = texts[p]
+            if not text.startswith("---"):
+                continue
+            end = text.find("\n---", 3)
+            if end < 0:
+                continue
+            for sid in sorted(set(re.findall(r"S-\d+", text[3:end])) & purged_ids):
+                findings["警告（完全削除済みIDへの参照）"].append(
+                    f"{rel(p)} フロントマターの {sid} は完全削除済みのため出典参照を外す"
+                )
+
     # 台帳の大きさ
     limit_count, limit_lines = 200, 2000
     schema = root / "SCHEMA.md"
@@ -488,6 +511,8 @@ def lint(root: Path) -> dict[str, list[str]]:
 
     # reference・ハッシュ・マニフェスト
     for r in records:
+        if r.field("取り込み状態").startswith(("取り下げ", "完全削除済み")):
+            continue
         method = r.field("方式")
         origin = r.field("元の場所")
         storage = md_link_dest(r.field("保管先")) if r.field("保管先") else ""
@@ -933,7 +958,9 @@ def search_ledger(root: Path, query: str) -> list[dict]:
 
 TEXT_EXTS = {
     ".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini",
-    ".conf", ".csv", ".tsv", ".html", ".htm", ".xml", "",
+    ".conf", ".csv", ".tsv", ".html", ".htm", ".xml", ".svg", ".py", ".js",
+    ".ts", ".tsx", ".jsx", ".rb", ".go", ".rs", ".java", ".c", ".h", ".cpp",
+    ".cs", ".php", ".sh", ".log", ".eml", ".vcf", ".ics", ".rst", ".tex", "",
 }
 
 
@@ -952,10 +979,11 @@ def find_refs(root: Path, terms: list[str]) -> dict:
         term = term.strip()
         if not term:
             continue
-        needles.append(term)
+        needles.append(unicodedata.normalize("NFC", term))
         encoded = quote(term, safe="")
         if encoded != term:
             needles.append(encoded)
+            needles.append(encoded.lower())
     if not needles:
         raise ValueError("検索語が空")
     import os
@@ -963,37 +991,59 @@ def find_refs(root: Path, terms: list[str]) -> dict:
 
     hits = []
     skipped_secret = 0
+    unsearched: Counter = Counter()
     for dirpath, dirnames, filenames in os.walk(root):
         current = Path(dirpath)
         rel_dir = current.relative_to(root)
-        dirnames[:] = [
-            d for d in sorted(dirnames)
-            if d not in (".git", ".hg", ".svn", "__pycache__")
-            and not (current / d).is_symlink()
-        ]
+        keep = []
+        for d in sorted(dirnames):
+            if d in (".git", ".hg", ".svn", "__pycache__"):
+                unsearched[f"{d}/（内部フォルダ）"] += 1
+            elif (current / d).is_symlink():
+                unsearched["シンボリックリンク（フォルダ）"] += 1
+            else:
+                keep.append(d)
+        dirnames[:] = keep
         for filename in sorted(filenames):
             path = current / filename
             rel_path = rel_dir / filename
             if path.is_symlink() or not stat_mod.S_ISREG(path.lstat().st_mode):
+                unsearched["シンボリックリンク・通常ファイル以外"] += 1
                 continue
-            filename_match = any(n in str(rel_path) for n in needles)
+            filename_match = any(
+                n in unicodedata.normalize("NFC", str(rel_path)) for n in needles
+            )
             lines: list[int] = []
             if is_secret_path(rel_path):
                 if not filename_match:
                     skipped_secret += 1
                     continue
             elif path.suffix.lower() in TEXT_EXTS:
-                text = read_text(path)
+                try:
+                    raw = path.read_bytes()
+                except OSError:
+                    unsearched["読めないファイル"] += 1
+                    raw = b""
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    text = raw.decode("cp932", errors="replace")
                 for lineno, line in enumerate(text.splitlines(), 1):
-                    if any(n in line for n in needles):
+                    if any(n in unicodedata.normalize("NFC", line) for n in needles):
                         lines.append(lineno)
+            elif not filename_match:
+                unsearched[path.suffix.lower() or "(拡張子なし)"] += 1
             if filename_match or lines:
                 hits.append({
                     "path": str(rel_path),
                     "filename_match": filename_match,
                     "lines": lines,
                 })
-    return {"hits": hits, "skipped_secret_files": skipped_secret}
+    return {
+        "hits": hits,
+        "skipped_secret_files": skipped_secret,
+        "unsearched": dict(sorted(unsearched.items())),
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1183,6 +1233,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"- {hit['path']}（{' / '.join(parts)}）")
             if result["skipped_secret_files"]:
                 print(f"- 中身を開かなかった秘密情報ファイル: {result['skipped_secret_files']}件（件数のみ）")
+            if result["unsearched"]:
+                detail = "、".join(f"{k} {v}件" for k, v in result["unsearched"].items())
+                print(f"- 中身を検索していないファイル: {detail}（該当なしでも未検索分は別途確認）")
         return 0
     return 2
 

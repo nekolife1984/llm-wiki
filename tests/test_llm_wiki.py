@@ -151,6 +151,35 @@ class LintTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             llm_wiki.find_refs(self.base, ["  "])
 
+
+    def test_refs_reports_unsearched_and_lowercase_encoding(self):
+        write(self.base / "wiki/concepts/概念B.md", "# 概念B\n\n[概念A](%e6%a6%82%e5%bf%b5a.md)\n")
+        write(self.base / "raw/資料.pdf", "概念A\n")
+        write(self.base / "raw/図.svg", "<svg>概念A</svg>\n")
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("wiki/concepts/概念B.md", paths)
+        self.assertIn("raw/図.svg", paths)
+        self.assertNotIn("raw/資料.pdf", paths)
+        self.assertEqual(result["unsearched"].get(".pdf"), 1)
+
+    def test_lint_withdrawn_and_tombstone(self):
+        write(
+            self.base / "sources.md",
+            "# 出典台帳\n\n## S-001\n\n- タイトル: 資料\n- 方式: copy\n"
+            "- 元の場所: /sample/a.md\n- 保管先: なし\n- ハッシュ: " + "a" * 64 + "\n"
+            "- 取り込み状態: 取り下げ（2026-12-19、理由）\n\n"
+            "## S-002\n\n- 取り込み状態: 完全削除済み（2026-12-19）\n",
+        )
+        write(
+            self.base / "wiki/concepts/概念A.md",
+            "# 概念A\n\n## 出典\n\n- [S-002](../../sources.md#s-002) — 節\n",
+        )
+        findings = llm_wiki.lint(self.base)
+        self.assertEqual(findings["リンク切れ"], [])
+        self.assertEqual(findings["警告（ハッシュ不一致）"], [])
+        self.assertTrue(any("S-002" in x for x in findings["警告（完全削除済みIDへの参照）"]))
+
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):
             llm_wiki.lint(self.base / "nope")
