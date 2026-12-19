@@ -14,6 +14,7 @@ find . -maxdepth 1 -type f \( -name sources.md -o -name 'sources-*.md' \) -exec 
 find . -maxdepth 1 -type f \( -name sources.md -o -name 'sources-*.md' \) -exec grep -nHF '認証設計ガイド' {} +
 ```
 
+同梱スクリプトが使える場合は `scripts/llm_wiki.py ledger-search <ナレッジフォルダ> <検索語>` で該当記録だけを抜き出し、`scripts/llm_wiki.py next-id <ナレッジフォルダ>` で次のID（全台帳ファイルの最大+1、空なら S-001）を得てよい。使えない場合は次の手作業手順で同じことを行う。
 ID見出しの行番号も検索し、例えば該当見出しが6行目で次の見出しが17行目なら `sed -n '6,16p' sources-archive.md` でその節だけを読む。
 必要な記録だけを読み、必要に応じてその記録のマニフェストを検索する。
 IDを新規採番するときは全台帳ファイルの `## S-数字` 見出しを検索し、数値として最大のIDに1を加える（空なら S-001）。

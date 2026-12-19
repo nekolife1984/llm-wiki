@@ -255,6 +255,29 @@ class ScanManifestTest(unittest.TestCase):
         self.assertEqual(result["追加"], [])
         self.assertEqual(result["削除"], [])
 
+    def test_init_next_id_and_ledger_search(self):
+        root = Path(self.tmp.name) / "wiki1"
+        result = llm_wiki.init_wiki(root, "markdown", "認証")
+        self.assertIn("SCHEMA.md", result["created"])
+        self.assertIn("link_style: markdown", (root / "SCHEMA.md").read_text(encoding="utf-8"))
+        self.assertIn("[overview](overview.md)", (root / "wiki/index.md").read_text(encoding="utf-8"))
+        for rel in ("raw/assets", "raw/extracts", "raw/manifests", "wiki/concepts", "wiki/entities", "wiki/syntheses"):
+            self.assertTrue((root / rel).is_dir())
+        # 既存ファイルは上書きしない
+        (root / "SCHEMA.md").write_text("既存\n", encoding="utf-8")
+        again = llm_wiki.init_wiki(root)
+        self.assertEqual(again["created"], [])
+        self.assertEqual((root / "SCHEMA.md").read_text(encoding="utf-8"), "既存\n")
+        # 空台帳は S-001、分割台帳をまたいで最大+1
+        self.assertEqual(llm_wiki.next_id(root), "S-001")
+        (root / "sources.md").write_text("# 出典台帳\n\n## S-002\n\n- タイトル: 認証ガイド\n- 元の場所: /docs/auth.md\n", encoding="utf-8")
+        (root / "sources-archive.md").write_text("# 出典台帳（旧版）\n\n## S-007\n\n- タイトル: 旧資料\n- 元の場所: /old/x.md\n", encoding="utf-8")
+        self.assertEqual(llm_wiki.next_id(root), "S-008")
+        self.assertEqual([h["id"] for h in llm_wiki.search_ledger(root, "S-007")], ["S-007"])
+        self.assertEqual([h["id"] for h in llm_wiki.search_ledger(root, "認証")], ["S-002"])
+        self.assertEqual([h["id"] for h in llm_wiki.search_ledger(root, "auth.md")], ["S-002"])
+        self.assertEqual(llm_wiki.search_ledger(root, "存在しない"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
