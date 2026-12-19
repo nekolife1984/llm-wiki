@@ -863,6 +863,18 @@ def init_wiki(root: Path, link_style: str = "wikilink", theme: str = "") -> dict
     """フォルダ構成と雛形を作る。既存のファイル・フォルダには触らない。"""
     if root.exists() and not root.is_dir():
         raise ValueError(f"対象がフォルダではない: {root}")
+    templates = init_templates(link_style, theme)
+    conflicts = []
+    for rel in INIT_DIRS:
+        target = root / rel
+        if target.exists() and not target.is_dir():
+            conflicts.append(f"{rel}（フォルダの場所にファイルがある）")
+    for rel in templates:
+        target = root / rel
+        if target.exists() and not target.is_file():
+            conflicts.append(f"{rel}（ファイルの場所にフォルダ等がある）")
+    if conflicts:
+        raise ValueError("同名の衝突があるため何も作らない: " + "、".join(conflicts))
     created: list[str] = []
     existing: list[str] = []
     for rel in INIT_DIRS:
@@ -874,7 +886,7 @@ def init_wiki(root: Path, link_style: str = "wikilink", theme: str = "") -> dict
         else:
             target.mkdir(parents=True)
             created.append(rel + "/")
-    for rel, text in init_templates(link_style, theme).items():
+    for rel, text in templates.items():
         target = root / rel
         if target.exists():
             existing.append(rel)
@@ -900,6 +912,8 @@ def search_ledger(root: Path, query: str) -> list[dict]:
     if not root.is_dir():
         raise ValueError(f"ナレッジフォルダが見つからない: {root}")
     q = query.strip().lower()
+    if not q:
+        raise ValueError("検索語が空")
     hits = []
     for ledger in ledger_files(root):
         for record in parse_ledger(ledger):
@@ -950,7 +964,7 @@ def main(argv: list[str] | None = None) -> int:
     p_manifest.add_argument("--json", action="store_true", help="JSONで出力する（照合時）")
 
     p_init = sub.add_parser("init", help="ナレッジフォルダの構成と雛形を作る（既存ファイルは上書きしない）")
-    p_init.add_argument("root", nargs="?", default=".", help="ナレッジフォルダ（既定: カレント）")
+    p_init.add_argument("root", help="ナレッジフォルダ")
     p_init.add_argument("--link-style", choices=["wikilink", "markdown"], default="wikilink", help="リンク形式（既定: wikilink）")
     p_init.add_argument("--theme", default="", help="テーマ（SCHEMA.md 雛形へ反映）")
     p_init.add_argument("--json", action="store_true", help="JSONで出力する")
@@ -1043,7 +1057,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "init":
         try:
-            result = init_wiki(Path(args.root), args.link_style, args.theme)
+            result = init_wiki(Path(args.root), args.link_style, " ".join(args.theme.split()))
         except (ValueError, OSError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             return 2

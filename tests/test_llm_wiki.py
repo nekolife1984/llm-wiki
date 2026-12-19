@@ -278,6 +278,21 @@ class ScanManifestTest(unittest.TestCase):
         self.assertEqual([h["id"] for h in llm_wiki.search_ledger(root, "auth.md")], ["S-002"])
         self.assertEqual(llm_wiki.search_ledger(root, "存在しない"), [])
 
+    def test_init_conflicts_create_nothing(self):
+        root = Path(self.tmp.name) / "wiki2"
+        (root / "SCHEMA.md").mkdir(parents=True)
+        with self.assertRaises(ValueError):
+            llm_wiki.init_wiki(root)
+        self.assertFalse((root / "raw").exists())
+        root2 = Path(self.tmp.name) / "wiki3"
+        root2.mkdir()
+        (root2 / "wiki").write_text("x\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            llm_wiki.init_wiki(root2)
+        self.assertFalse((root2 / "raw").exists())
+        with self.assertRaises(ValueError):
+            llm_wiki.search_ledger(root2, "  ")
+
 
 if __name__ == "__main__":
     unittest.main()
