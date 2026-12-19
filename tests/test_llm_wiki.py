@@ -170,6 +170,19 @@ class LintTest(unittest.TestCase):
             ["認証", "運用"],
         )
         self.assertEqual(llm_wiki.parse_frontmatter_tags("# x\n"), [])
+        # インデントなしのブロック形式とYAMLコメント
+        self.assertEqual(
+            llm_wiki.parse_frontmatter_tags("---\ntags:\n- 認証 # 横断\n- 運用\n---\n# x\n"),
+            ["認証", "運用"],
+        )
+        self.assertEqual(
+            llm_wiki.parse_frontmatter_tags("---\ntags: [認証, 運用] # 横断\n---\n# x\n"),
+            ["認証", "運用"],
+        )
+        self.assertEqual(
+            llm_wiki.parse_schema_tags("## タグ一覧\n\n* **認証** — 説明\n\n### 運用系\n\n- 運用\n\n## 次\n\n- 対象外\n"),
+            {"認証", "運用"},
+        )
         self.assertEqual(
             llm_wiki.parse_schema_tags("## タグ一覧\n\n- （まだ無い）\n"),
             set(),

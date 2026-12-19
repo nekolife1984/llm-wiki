@@ -309,7 +309,8 @@ def is_excluded_path(rel_path: Path) -> bool:
 
 def _clean_tag(value: str) -> str:
     """フロントマターやSCHEMAのタグ表記から引用符等を取り除く。"""
-    value = value.strip().strip(",")
+    value = re.split(r"\s+#", value.strip(), maxsplit=1)[0].strip().strip(",")
+    value = value.strip("*").strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
         value = value[1:-1].strip()
     return value.strip("`").strip()
@@ -332,14 +333,14 @@ def parse_frontmatter_tags(text: str) -> list[str]:
         m = re.match(r"^tags\s*:\s*(.*)$", line)
         if m:
             in_tags = True
-            rest = m.group(1).strip()
+            rest = re.split(r"\s+#", m.group(1).strip(), maxsplit=1)[0].strip()
             if rest:
                 if rest.startswith("[") and rest.endswith("]"):
                     rest = rest[1:-1]
                 tags.extend(_clean_tag(v) for v in rest.split(","))
             continue
         if in_tags:
-            item = re.match(r"^\s+-\s+(.+?)\s*$", line)
+            item = re.match(r"^\s*[-*]\s+(.+?)\s*$", line)
             if item:
                 tags.append(_clean_tag(item.group(1)))
                 continue
@@ -363,12 +364,18 @@ def parse_schema_tags(text: str) -> set[str]:
     """
     tags: set[str] = set()
     in_section = False
+    section_level = 0
     for line in text.splitlines():
-        heading = re.match(r"^#{1,6}\s+(.*?)\s*$", line)
+        heading = re.match(r"^(#{1,6})\s+(.*?)\s*$", line)
         if heading:
-            in_section = "タグ一覧" in heading.group(1)
+            level = len(heading.group(1))
+            if "タグ一覧" in heading.group(2):
+                in_section = True
+                section_level = level
+            elif in_section and level <= section_level:
+                in_section = False
             continue
-        inline = re.match(r"^\s*-\s*タグ一覧\s*[:：]\s*(.+?)\s*$", line)
+        inline = re.match(r"^\s*[-*]\s*タグ一覧\s*[:：]\s*(.+?)\s*$", line)
         if inline:
             for value in re.split(r"[、,]", inline.group(1)):
                 tag = _clean_tag(value)
@@ -376,7 +383,7 @@ def parse_schema_tags(text: str) -> set[str]:
                     tags.add(tag)
             continue
         if in_section:
-            item = re.match(r"^\s*-\s+(.+?)\s*$", line)
+            item = re.match(r"^\s*[-*]\s+(.+?)\s*$", line)
             if not item:
                 continue
             value = item.group(1).strip()
@@ -967,7 +974,7 @@ def schema_template(link_style: str, theme: str) -> str:
 - copy した資料は raw/ にID付きファイル名で保存し、書き換えない
 - 付随画像は raw/assets/、作り直せる抽出テキストは raw/extracts/ に置く。抽出テキストとマニフェストにも台帳IDを付ける
 - 新規ページを作る前にページ名と別名（任意の `aliases` を含む）で既存ページを探す。別名の衝突に注意し、ページリンクは link_style に従う
-- 検索用タグはフロントマターの任意項目 `tags` とし、分類を横断するテーマに1ページ2〜5個程度まで付ける。新しいタグの前に既存タグを検索して再利用を優先し、よく使うタグは末尾のタグ一覧へ記録する。別名・略称は `aliases` に入れ、分類と重複するだけのタグは付けない
+- 検索用タグはフロントマターの任意項目 `tags` とし、分類を横断するテーマに1ページに5個程度まで（通常2〜5個）付ける。新しいタグの前に既存タグを検索して再利用を優先し、よく使うタグは末尾のタグ一覧へ記録する。別名・略称は `aliases` に入れ、分類と重複するだけのタグは付けない
 - 出典は既定では各ページ末尾に台帳IDへのリンクと根拠箇所（節・ページ番号など）を残す。フロントマターは任意とし、フロントマターだけに台帳IDと根拠箇所を残してもよい
 - フォルダ指定の取り込みでは資料を移動せず、マニフェストで変更と未取り込み範囲を照合する。部分取り込みは同じ版のIDで指定範囲の未取り込み部分（指定がなければ残り全て）を取り込む。inbox は設けない
 - ソースコードはコードの地図と意図を残す形で取り込み、コードの転載や関数仕様の写しはしない。秘密情報を含むファイルは読まず記録しない。台帳にはブランチ・対象コミット・取り込み範囲を記録する
