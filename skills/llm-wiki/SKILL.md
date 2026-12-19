@@ -260,6 +260,9 @@ PDF・Office 文書は通常、原本を reference し、元の場所を台帳�
 - 調べる価値のある不足（追加資料や深掘りの候補）
 
 点検は読み取り専用で行い、自動修正しない。フロントマターは任意とし、有無・形式・項目の検証は行わない。検証ゲートは設けず、直すかどうかはユーザーが決める。
+機械的な点検は、同梱スクリプト `scripts/llm_wiki.py` の `lint` サブコマンドで実行してよい（Python 標準ライブラリのみ、読み取り専用）。
+例: `python3 <スキル>/scripts/llm_wiki.py lint <ナレッジフォルダ>`。
+スクリプトが使えない環境では、[点検（lint）の詳細](references/workflow.md#点検lintの詳細) の手作業手順で同じ観点を点検する。
 点検後は `wiki/log.md` に `lint` で結果の要約だけを追記する。書き込みを伴わない指示があればログも追記しない。
 具体的な手順は [references/workflow.md](references/workflow.md#点検lintの詳細) を参照する。
 

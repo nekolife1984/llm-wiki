@@ -1,0 +1,107 @@
+import hashlib
+import importlib.util
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "llm_wiki", ROOT / "skills/llm-wiki/scripts/llm_wiki.py"
+)
+llm_wiki = importlib.util.module_from_spec(SPEC)
+sys.modules["llm_wiki"] = llm_wiki
+SPEC.loader.exec_module(llm_wiki)
+
+
+def write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def make_wiki(base: Path) -> Path:
+    write(base / "SCHEMA.md", "# 作法\n\n- link_style: wikilink\n")
+    write(
+        base / "sources.md",
+        "# 出典台帳\n\n## S-001\n\n- タイトル: 資料\n- 方式: copy\n"
+        "- 元の場所: /sample/a.md\n- 保管先: [raw/S-001-a.md](raw/S-001-a.md)\n"
+        "- ハッシュ: 不明\n- 取り込み状態: 取り込み済み\n",
+    )
+    write(base / "raw/S-001-a.md", "資料\n")
+    write(
+        base / "wiki/index.md",
+        "# 目次\n\n- [[overview]] - 概要\n- [[概念A]] - A\n",
+    )
+    write(base / "wiki/log.md", "# ログ\n")
+    write(base / "wiki/overview.md", "# 概要\n\n[[概念A]] を参照。\n")
+    write(
+        base / "wiki/concepts/概念A.md",
+        "---\nsources:\n  - \"S-001 — 節\"\n---\n\n# 概念A\n\n## 詳細\n\n本文。[[overview]] も参照。\n\n"
+        "## 出典\n\n- [S-001](../../sources.md#s-001) — 節\n",
+    )
+    return base
+
+
+class LintTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = make_wiki(Path(self.tmp.name) / "kb")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_clean_wiki_has_no_findings(self):
+        findings = llm_wiki.lint(self.base)
+        for cat, items in findings.items():
+            if cat == "未確認":
+                continue
+            self.assertEqual(items, [], cat)
+
+    def test_broken_link_index_and_ledger_id(self):
+        write(
+            self.base / "wiki/concepts/概念B.md",
+            "# 概念B\n\n[無い](無い.md) と [[未作成]]。\n\n"
+            "- [S-999](../../sources.md#s-999) — 節\n",
+        )
+        findings = llm_wiki.lint(self.base)
+        self.assertTrue(any("無い.md" in x for x in findings["リンク切れ"]))
+        self.assertTrue(
+            any("未作成" in x for x in findings["未作成ページ候補・意図の要確認"])
+        )
+        self.assertTrue(any("概念B" in x for x in findings["index 未掲載ページ"]))
+        self.assertTrue(
+            any(
+                "S-999" in x
+                for x in findings["出典台帳のID不存在・重複・出典リンクの所在不一致"]
+            )
+        )
+
+    def test_lint_does_not_write(self):
+        before = {
+            p: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in self.base.rglob("*")
+            if p.is_file()
+        }
+        llm_wiki.lint(self.base)
+        after = {
+            p: (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in self.base.rglob("*")
+            if p.is_file()
+        }
+        self.assertEqual(before, after)
+
+    def test_samples_match_report(self):
+        for name in ("examples", "examples-markdown"):
+            findings = llm_wiki.lint(ROOT / name)
+            self.assertEqual(findings["リンク切れ"], [], name)
+            self.assertEqual(findings["index 未掲載ページ"], [], name)
+            self.assertEqual(
+                findings["孤立ページ"], ["wiki/concepts/認証監査ログ.md"], name
+            )
+            self.assertEqual(len(findings["警告（reference 先の不存在）"]), 2, name)
+            self.assertEqual(findings["警告（ハッシュ不一致）"], [], name)
+
+
+if __name__ == "__main__":
+    unittest.main()
