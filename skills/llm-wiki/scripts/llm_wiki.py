@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""llm-wiki の機械的な定型作業を助ける同梱CLI。
+
+Python 標準ライブラリのみで動く。既定は読み取り専用で報告だけを行い、
+ファイルを書き換える操作は明示したときだけ行う。検証ゲートではない。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+from urllib.parse import unquote
+
+LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
+FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
+WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
+MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)]+)\)")
+REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(\S+)", re.MULTILINE)
+REF_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\[([^\]]*)\]")
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+HASH_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+URL_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+
+
+def read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def strip_code(text: str) -> str:
+    """コードブロックとインラインコードを除く（行数は保つ）。"""
+    out = []
+    in_fence = False
+    fence_marker = ""
+    prev_blank = True
+    in_list = False
+    in_indented_code = False
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            marker = stripped[:3]
+            if not in_fence:
+                in_fence, fence_marker = True, marker
+            elif marker == fence_marker:
+                in_fence = False
+            out.append("")
+            continue
+        if in_fence:
+            out.append("")
+            continue
+        if not line.strip():
+            prev_blank = True
+            out.append("")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        is_list = bool(re.match(r"\s*([-*+]|\d+[.)])\s", line))
+        if indent >= 4 and not is_list and not in_list and (prev_blank or in_indented_code):
+            in_indented_code = True
+            prev_blank = False
+            out.append("")
+            continue
+        in_indented_code = False
+        if is_list:
+            in_list = True
+        elif indent == 0:
+            in_list = False
+        prev_blank = False
+        out.append(re.sub(r"`[^`]*`", "", line))
+    return "\n".join(out)
+
+
+def slugify(heading: str) -> str:
+    text = heading.strip().lower()
+    text = re.sub(r"[^\w\- ]", "", text, flags=re.UNICODE)
+    return text.replace(" ", "-")
+
+
+def headings_of(text: str) -> set[str]:
+    anchors: set[str] = set()
+    counts: dict[str, int] = defaultdict(int)
+    for line in strip_code(text).splitlines():
+        m = HEADING_RE.match(line)
+        if not m:
+            continue
+        title = m.group(2).strip()
+        anchors.add(title)
+        slug = slugify(title)
+        anchors.add(slug)
+        if counts[slug]:
+            anchors.add(f"{slug}-{counts[slug]}")
+        counts[slug] += 1
+    return anchors
+
+
+def anchor_ok(anchor: str, anchors: set[str]) -> bool:
+    anchor = unquote(anchor).strip()
+    return anchor in anchors or slugify(anchor) in anchors
+
+
+class Link:
+    def __init__(self, source: Path, line: int, kind: str, target: str, anchor: str = ""):
+        self.source = source
+        self.line = line
+        self.kind = kind  # wikilink / markdown
+        self.target = target
+        self.anchor = anchor
+
+
+def extract_links(path: Path, text: str) -> list[Link]:
+    clean = strip_code(text)
+    links: list[Link] = []
+    ref_defs = {m.group(1).strip().lower(): m.group(2) for m in REF_DEF_RE.finditer(clean) if not m.group(1).strip().startswith("^")}
+    for lineno, line in enumerate(clean.splitlines(), 1):
+        for m in WIKILINK_RE.finditer(line):
+            inner = m.group(1)
+            target = re.split(r"\\?\|", inner, maxsplit=1)[0].strip()
+            if "#" in target:
+                name, anchor = target.split("#", 1)
+            else:
+                name, anchor = target, ""
+            links.append(Link(path, lineno, "wikilink", name.strip(), anchor.strip()))
+        for m in MD_LINK_RE.finditer(line):
+            dest = m.group(2).strip()
+            if dest.startswith("<") and ">" in dest:
+                dest = dest[1 : dest.index(">")]
+            else:
+                dest = dest.split()[0] if dest.split() else ""
+            if "#" in dest:
+                target, anchor = dest.split("#", 1)
+            else:
+                target, anchor = dest, ""
+            links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
+        for m in REF_LINK_RE.finditer(line):
+            label = (m.group(2) or m.group(1)).strip().lower()
+            dest = ref_defs.get(label)
+            if not dest:
+                continue
+            if "#" in dest:
+                target, anchor = dest.split("#", 1)
+            else:
+                target, anchor = dest, ""
+            links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
+        if REF_DEF_RE.match(line):
+            continue
+        for m in re.finditer(r"(?<!!)\[([^\]]+)\](?![\[(])", line):
+            label = m.group(1).strip()
+            if label.lower() in ref_defs and label.lower() not in ("x", "") and not label.startswith("^"):
+                dest = ref_defs[label.lower()]
+                if "#" in dest:
+                    target, anchor = dest.split("#", 1)
+                else:
+                    target, anchor = dest, ""
+                links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
+    return links
+
+
+def ledger_files(root: Path) -> list[Path]:
+    files = []
+    main = root / "sources.md"
+    if main.is_file():
+        files.append(main)
+    files.extend(sorted(p for p in root.glob("sources-*.md") if p.is_file()))
+    return files
+
+
+class Record:
+    def __init__(self, sid: str, ledger: Path):
+        self.sid = sid
+        self.ledger = ledger
+        self.fields: dict[str, str] = {}
+        self.raw_lines: list[str] = []
+
+    def field(self, name: str) -> str:
+        return self.fields.get(name, "").strip()
+
+
+def parse_ledger(path: Path) -> list[Record]:
+    records: list[Record] = []
+    current: Record | None = None
+    for line in read_text(path).splitlines():
+        m = LEDGER_ID_RE.match(line)
+        if m:
+            current = Record(m.group(1), path)
+            records.append(current)
+            continue
+        if current is None:
+            continue
+        if line.startswith("## "):
+            current = None
+            continue
+        current.raw_lines.append(line)
+        fm = FIELD_RE.match(line)
+        if fm:
+            current.fields[fm.group(1).strip()] = fm.group(2).strip()
+    return records
+
+
+def md_link_dest(value: str) -> str:
+    m = MD_LINK_RE.search(value)
+    if m:
+        dest = m.group(2).strip().split()[0]
+        return unquote(dest.split("#", 1)[0])
+    return value.strip().strip("`")
+
+
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_manifest_rows(path: Path) -> list[dict[str, str]]:
+    rows = []
+    for line in read_text(path).splitlines():
+        line = line.strip()
+        if not line.startswith("|") or "---" in line:
+            continue
+        cells = [c.strip() for c in line.strip("|").split("|")]
+        if len(cells) < 3 or cells[0].startswith("ファイル"):
+            continue
+        rows.append(
+            {
+                "path": cells[0].strip("`"),
+                "size": cells[1] if len(cells) > 1 else "",
+                "hash": cells[2] if len(cells) > 2 else "",
+                "state": cells[4] if len(cells) > 4 else "",
+            }
+        )
+    return rows
+
+
+CATEGORIES = [
+    "リンク切れ",
+    "未作成ページ候補・意図の要確認",
+    "index 未掲載ページ",
+    "孤立ページ",
+    "ページ名の重複",
+    "出典台帳のID不存在・重複・出典リンクの所在不一致",
+    "警告（reference 先の不存在）",
+    "警告（ハッシュ不一致）",
+    "警告（マニフェストのリンク切れ・ファイルの追加や削除）",
+    "警告（台帳の分割目安超過）",
+    "警告（コード由来ページの鮮度・消えたファイルに由来する記述）",
+    "未確認",
+]
+
+
+SECRET_NAME_RE = re.compile(
+    r"(^\.env(\..*)?$|^\.npmrc$|^\.pypirc$|^credentials|^secrets|\.pem$|\.key$|\.p12$|^id_|\.tfstate)",
+    re.IGNORECASE,
+)
+EXCLUDED_DIRS = {
+    ".git", "node_modules", "vendor", ".venv", "dist", "build", "target",
+    "__pycache__", ".ssh", ".aws",
+}
+LOCK_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock"}
+
+
+def is_secret_path(rel_path: Path) -> bool:
+    return any(
+        part in (".ssh", ".aws") or SECRET_NAME_RE.search(part) for part in rel_path.parts
+    )
+
+
+def is_excluded_path(rel_path: Path) -> bool:
+    if any(part in EXCLUDED_DIRS for part in rel_path.parts):
+        return True
+    if rel_path.name in LOCK_FILES:
+        return True
+    return is_secret_path(rel_path)
+
+
+def lint(root: Path) -> dict[str, list[str]]:
+    root = root.resolve()
+    findings: dict[str, list[str]] = {c: [] for c in CATEGORIES}
+    if not root.is_dir():
+        raise ValueError(f"ナレッジフォルダが存在しない: {root}")
+    wiki = root / "wiki"
+    if not wiki.is_dir():
+        raise ValueError(f"wiki/ が無い: {root}")
+    pages = sorted(wiki.rglob("*.md"))
+    by_stem: dict[str, list[Path]] = defaultdict(list)
+    for p in pages:
+        by_stem[p.stem].append(p)
+    for stem, paths in sorted(by_stem.items()):
+        if len(paths) > 1:
+            rels = ", ".join(str(p.relative_to(root)) for p in paths)
+            findings["ページ名の重複"].append(f"{stem}: {rels}")
+
+    texts = {p: read_text(p) for p in pages}
+    anchors = {p: headings_of(t) for p, t in texts.items()}
+    all_links: list[Link] = []
+    for p in pages:
+        all_links.extend(extract_links(p, texts[p]))
+
+    def rel(p: Path) -> str:
+        try:
+            return str(p.relative_to(root))
+        except ValueError:
+            return str(p)
+
+    inbound: dict[Path, set[Path]] = defaultdict(set)
+    index_targets: set[Path] = set()
+    index_path = wiki / "index.md"
+    log_path = wiki / "log.md"
+
+    # 台帳
+    ledgers = ledger_files(root)
+    records: list[Record] = []
+    for lf in ledgers:
+        records.extend(parse_ledger(lf))
+    by_id: dict[str, list[Record]] = defaultdict(list)
+    for r in records:
+        by_id[r.sid].append(r)
+    for sid, recs in sorted(by_id.items()):
+        if len(recs) > 1:
+            where = ", ".join(rel(r.ledger) for r in recs)
+            findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
+                f"{sid} が複数ある: {where}"
+            )
+
+    # リンク解決
+    for link in all_links:
+        src_rel = f"{rel(link.source)}:{link.line}"
+        if link.kind == "wikilink":
+            if not link.target:
+                if link.anchor and not anchor_ok(link.anchor, anchors[link.source]):
+                    findings["リンク切れ"].append(f"{src_rel} 見出し #{link.anchor} が無い")
+                continue
+            targets = by_stem.get(link.target, [])
+            if not targets:
+                findings["未作成ページ候補・意図の要確認"].append(
+                    f"{src_rel} [[{link.target}]] のページが無い"
+                )
+                continue
+            for t in targets:
+                if t != link.source:
+                    inbound[t].add(link.source)
+                if link.source == index_path:
+                    index_targets.add(t)
+            if link.anchor and not any(anchor_ok(link.anchor, anchors[t]) for t in targets):
+                findings["リンク切れ"].append(
+                    f"{src_rel} [[{link.target}#{link.anchor}]] の見出しが無い"
+                )
+            continue
+        # markdown
+        dest = link.target
+        if not dest:
+            if link.anchor and not anchor_ok(link.anchor, anchors[link.source]):
+                findings["リンク切れ"].append(f"{src_rel} 見出し #{link.anchor} が無い")
+            continue
+        if URL_RE.match(dest) or dest.startswith("mailto:"):
+            continue
+        resolved = (link.source.parent / dest).resolve()
+        # 出典リンク（台帳）
+        if re.fullmatch(r"sources(-[^/]+)?\.md", Path(dest).name) and link.anchor:
+            if not re.fullmatch(r"s-\d+", link.anchor, re.IGNORECASE):
+                if resolved.is_file() and not anchor_ok(link.anchor, headings_of(read_text(resolved))):
+                    findings["リンク切れ"].append(f"{src_rel} {dest}#{link.anchor} の見出しが無い")
+                elif not resolved.exists():
+                    findings["リンク切れ"].append(f"{src_rel} {dest} が存在しない")
+                continue
+            sid = link.anchor.upper()
+            recs = by_id.get(sid, [])
+            if not recs:
+                findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
+                    f"{src_rel} {sid} が台帳に無い"
+                )
+            elif all(r.ledger.resolve() != resolved for r in recs):
+                actual = ", ".join(rel(r.ledger) for r in recs)
+                findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
+                    f"{src_rel} {sid} のリンク先 {dest} が実際の所在 {actual} と違う"
+                )
+            continue
+        if resolved in anchors or (resolved.is_file() and resolved.suffix == ".md" and wiki in resolved.parents):
+            if resolved != link.source:
+                inbound[resolved].add(link.source)
+            if link.source == index_path:
+                index_targets.add(resolved)
+            if link.anchor and resolved in anchors and not anchor_ok(link.anchor, anchors[resolved]):
+                findings["リンク切れ"].append(f"{src_rel} {dest}#{link.anchor} の見出しが無い")
+            continue
+        if not resolved.exists():
+            # wiki 内の .md を指すリンクはリンク切れ、それ以外も存在しない参照として報告
+            findings["リンク切れ"].append(f"{src_rel} {dest} が存在しない")
+        elif link.anchor and resolved.suffix == ".md":
+            if not anchor_ok(link.anchor, headings_of(read_text(resolved))):
+                findings["リンク切れ"].append(f"{src_rel} {dest}#{link.anchor} の見出しが無い")
+
+    # 本文中の未作成ページ候補
+    for p in pages:
+        for lineno, line in enumerate(strip_code(texts[p]).splitlines(), 1):
+            if "未作成ページ候補" in line:
+                findings["未作成ページ候補・意図の要確認"].append(
+                    f"{rel(p)}:{lineno} {line.strip()}"
+                )
+
+    # index 未掲載・孤立
+    if not index_path.is_file():
+        findings["index 未掲載ページ"].append("wiki/index.md が無い")
+    for p in pages:
+        if p in (index_path, log_path):
+            continue
+        if index_path.is_file() and p not in index_targets:
+            findings["index 未掲載ページ"].append(rel(p))
+        sources = {s for s in inbound.get(p, set()) if s not in (index_path, log_path)}
+        if not sources:
+            findings["孤立ページ"].append(rel(p))
+
+    # フロントマター sources のID
+    for p in pages:
+        text = texts[p]
+        if not text.startswith("---"):
+            continue
+        end = text.find("\n---", 3)
+        if end < 0:
+            continue
+        front = text[3:end]
+        in_sources = False
+        for line in front.splitlines():
+            if re.match(r"^sources\s*:", line):
+                in_sources = True
+                rest = line.split(":", 1)[1]
+                for sid in re.findall(r"S-\d+", rest):
+                    if sid not in by_id:
+                        findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
+                            f"{rel(p)} フロントマターの {sid} が台帳に無い"
+                        )
+                continue
+            if in_sources:
+                if re.match(r"^\S", line):
+                    in_sources = False
+                    continue
+                m = re.search(r"(S-\d+)", line)
+                if m and m.group(1) not in by_id:
+                    findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
+                        f"{rel(p)} フロントマターの {m.group(1)} が台帳に無い"
+                    )
+
+    # 台帳の大きさ
+    limit_count, limit_lines = 200, 2000
+    schema = root / "SCHEMA.md"
+    if schema.is_file():
+        m = re.search(r"各ファイル\s*([\d,]+)\s*件または\s*([\d,]+)\s*行", read_text(schema))
+        if m:
+            limit_count = int(m.group(1).replace(",", ""))
+            limit_lines = int(m.group(2).replace(",", ""))
+    for lf in ledgers:
+        count = len(parse_ledger(lf))
+        lines = len(read_text(lf).splitlines())
+        if count > limit_count or lines > limit_lines:
+            findings["警告（台帳の分割目安超過）"].append(
+                f"{rel(lf)}: {count}件 / {lines}行（目安 {limit_count}件 / {limit_lines}行）"
+            )
+
+    # reference・ハッシュ・マニフェスト
+    for r in records:
+        method = r.field("方式")
+        origin = r.field("元の場所")
+        storage = md_link_dest(r.field("保管先")) if r.field("保管先") else ""
+        if method == "reference" and origin:
+            if URL_RE.match(origin):
+                findings["未確認"].append(f"{r.sid} reference先URLは未確認: {origin}")
+            else:
+                op = Path(origin).expanduser()
+                if not op.is_absolute():
+                    if not (root / op).exists():
+                        findings["未確認"].append(
+                            f"{r.sid} reference先の相対パスの基準が不明で未確認: {origin}"
+                        )
+                elif not op.exists():
+                    findings["警告（reference 先の不存在）"].append(
+                        f"{r.sid} {origin} が存在しない"
+                    )
+        if method in ("copy", "extract") and storage and storage != "なし":
+            if not (root / storage).exists():
+                findings["リンク切れ"].append(f"{r.sid} 保管先 {storage} が存在しない")
+        hash_value = r.field("ハッシュ")
+        hm = HASH_RE.search(hash_value or "")
+        if hm:
+            target: Path | None = None
+            if method == "copy" and storage and storage != "なし":
+                target = root / storage
+            elif origin and not URL_RE.match(origin):
+                op = Path(origin).expanduser()
+                target = op if op.is_absolute() else root / op
+            if target is None or not target.is_file():
+                findings["未確認"].append(f"{r.sid} ハッシュ照合先を確認できない")
+            else:
+                actual_hash = sha256_of(target)
+                if actual_hash.lower() != hm.group(1).lower():
+                    findings["警告（ハッシュ不一致）"].append(
+                        f"{r.sid} {rel(target) if target.is_relative_to(root) else target} "
+                        f"記録 {hm.group(1).lower()} / 実測 {actual_hash}"
+                    )
+        elif hash_value:
+            findings["未確認"].append(f"{r.sid} ハッシュ不明のため未確認")
+
+        manifest_value = r.field("マニフェスト")
+        if manifest_value:
+            mpath = root / md_link_dest(manifest_value)
+            if not mpath.is_file():
+                findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
+                    f"{r.sid} マニフェスト {md_link_dest(manifest_value)} が存在しない"
+                )
+                rows = []
+            rows = parse_manifest_rows(mpath) if mpath.is_file() else []
+            # 実ファイルの基準: 保管先フォルダがあればそれ、無ければ元の場所
+            base: Path | None = None
+            base_is_storage = False
+            if storage and storage != "なし" and (root / storage).is_dir():
+                base = root / storage
+                base_is_storage = True
+            elif origin and not URL_RE.match(origin):
+                op = Path(origin).expanduser()
+                op = op if op.is_absolute() else root / op
+                if op.is_dir():
+                    base = op
+            if not mpath.is_file():
+                pass
+            elif base is None:
+                findings["未確認"].append(f"{r.sid} マニフェスト照合先を確認できない")
+            else:
+                listed = {row["path"] for row in rows}
+                for missing in sorted(listed):
+                    if not (base / missing).exists():
+                        findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
+                            f"{r.sid} マニフェストの {missing} が実ファイルに無い"
+                        )
+                if base_is_storage:
+                    # copy保管フォルダは対象範囲そのものなので追加も照合する。
+                    # reference先は対象範囲・除外条件を解釈できないため全列挙しない。
+                    actual = {
+                        str(p.relative_to(base))
+                        for p in base.rglob("*")
+                        if p.is_file() and not is_excluded_path(p.relative_to(base))
+                    }
+                    for added in sorted(actual - listed):
+                        findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
+                            f"{r.sid} 実ファイル {added} がマニフェストに無い"
+                        )
+                else:
+                    findings["未確認"].append(
+                        f"{r.sid} マニフェストの追加ファイルは対象範囲・除外条件のため未確認"
+                    )
+                for row in rows:
+                    hm2 = HASH_RE.search(row["hash"] or "")
+                    fpath = base / row["path"]
+                    if hm2 and fpath.is_file():
+                        actual_hash = sha256_of(fpath)
+                        if actual_hash.lower() != hm2.group(1).lower():
+                            findings["警告（ハッシュ不一致）"].append(
+                                f"{r.sid} {row['path']} 記録 {hm2.group(1).lower()} / 実測 {actual_hash}"
+                            )
+                    elif not hm2:
+                        findings["未確認"].append(f"{r.sid} {row['path']} ハッシュ不明のため未確認")
+
+        # コード由来の鮮度
+        commit = r.field("対象コミット")
+        if commit:
+            cm = re.search(r"\b([0-9a-fA-F]{7,40})\b", commit)
+            origin_path = Path(origin).expanduser() if origin and not URL_RE.match(origin) else None
+            if origin_path is not None and not origin_path.is_absolute():
+                origin_path = root / origin_path
+            head_file = origin_path / ".git" / "HEAD" if origin_path else None
+            if not cm or head_file is None or not head_file.is_file():
+                findings["未確認"].append(f"{r.sid} 対象コミットとの鮮度を確認できない")
+            else:
+                head = read_text(head_file).strip()
+                current = ""
+                if head.startswith("ref:"):
+                    ref = origin_path / ".git" / head[4:].strip()
+                    if ref.is_file():
+                        current = read_text(ref).strip()
+                else:
+                    current = head
+                if current and not current.lower().startswith(cm.group(1).lower()):
+                    findings["警告（コード由来ページの鮮度・消えたファイルに由来する記述）"].append(
+                        f"{r.sid} 対象コミット {cm.group(1)} と現在のHEAD {current[:12]} が違う"
+                    )
+                elif not current:
+                    findings["未確認"].append(f"{r.sid} 現在のコミットを確認できない")
+
+    return findings
+
+
+def print_lint(findings: dict[str, list[str]]) -> None:
+    print("# lint 機械点検の報告")
+    print()
+    print("| 観点 | 結果 |")
+    print("| --- | --- |")
+    for cat in CATEGORIES:
+        items = findings.get(cat, [])
+        if not items:
+            print(f"| {cat} | なし |")
+        else:
+            joined = "<br>".join(i.replace("|", "\\|") for i in items)
+            print(f"| {cat} | {joined} |")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="llm_wiki.py", description="llm-wiki 同梱CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_lint = sub.add_parser("lint", help="機械的な点検を行い報告する（読み取り専用）")
+    p_lint.add_argument("root", nargs="?", default=".", help="ナレッジフォルダ（既定: カレント）")
+    p_lint.add_argument("--json", action="store_true", help="JSONで出力する")
+    p_lint.add_argument(
+        "--strict", action="store_true", help="指摘があれば終了コード1にする（既定は常に0）"
+    )
+
+    args = parser.parse_args(argv)
+    if args.command == "lint":
+        try:
+            findings = lint(Path(args.root))
+        except ValueError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(findings, ensure_ascii=False, indent=2))
+        else:
+            print_lint(findings)
+        if args.strict and any(findings[c] for c in CATEGORIES if c != "未確認"):
+            return 1
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
