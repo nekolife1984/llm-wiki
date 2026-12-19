@@ -101,6 +101,54 @@ class LintTest(unittest.TestCase):
             )
             self.assertEqual(len(findings["警告（reference 先の不存在）"]), 2, name)
             self.assertEqual(findings["警告（ハッシュ不一致）"], [], name)
+            self.assertTrue(any("鮮度" in x for x in findings["未確認"]), name)
+
+    def test_nested_list_embed_escape_and_shortcut_ref(self):
+        write(
+            self.base / "wiki/index.md",
+            "# 目次\n\n- [[overview]] - 概要\n    - [[概念A]] - A\n",
+        )
+        write(
+            self.base / "wiki/concepts/概念A.md",
+            "# 概念A\n\n![[assets/図.png]] と [[overview|概要]]。\n\n"
+            "| リンク |\n| --- |\n| [[overview\\|概要]] |\n\n"
+            "[概念A] への参照。\n\n[概念A]: 概念A.md\n\n"
+            "[分割先](../../sources.md#分割先) も参照。\n",
+        )
+        write(self.base / "sources.md", "# 出典台帳\n\n## 分割先\n\n- なし\n")
+        findings = llm_wiki.lint(self.base)
+        self.assertEqual(findings["index 未掲載ページ"], [])
+        self.assertEqual(findings["未作成ページ候補・意図の要確認"], [])
+        self.assertEqual(
+            findings["出典台帳のID不存在・重複・出典リンクの所在不一致"], []
+        )
+
+    def test_missing_root_raises(self):
+        with self.assertRaises(ValueError):
+            llm_wiki.lint(self.base / "nope")
+
+    def test_manifest_reference_does_not_enumerate_excluded(self):
+        repo = Path(self.tmp.name) / "repo"
+        write(repo / "src/a.py", "x = 1\n")
+        write(repo / ".env", "SECRET=1\n")
+        write(repo / "node_modules/pkg/index.js", "x\n")
+        write(
+            self.base / "raw/manifests/S-002-repo-manifest.md",
+            "# マニフェスト\n\n| ファイル | サイズ | ハッシュ | 更新日時 | 状態 |\n"
+            "| --- | --- | --- | --- | --- |\n| src/a.py | 不明 | 不明 | 不明 | 済 |\n",
+        )
+        write(
+            self.base / "sources.md",
+            "# 出典台帳\n\n## S-002\n\n- タイトル: repo\n- 方式: reference\n"
+            f"- 元の場所: {repo}/\n- 保管先: なし\n- 対象コミット: abc1234\n"
+            "- マニフェスト: [raw/manifests/S-002-repo-manifest.md](raw/manifests/S-002-repo-manifest.md)\n"
+            "- 取り込み状態: 取り込み済み\n",
+        )
+        findings = llm_wiki.lint(self.base)
+        joined = str(findings)
+        self.assertNotIn(".env", joined)
+        self.assertNotIn("node_modules", joined)
+        self.assertTrue(any("鮮度" in x for x in findings["未確認"]))
 
 
 if __name__ == "__main__":

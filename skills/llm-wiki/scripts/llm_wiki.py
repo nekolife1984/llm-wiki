@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlparse
 
 LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
 FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
-WIKILINK_RE = re.compile(r"\[\[([^\]]+)\]\]")
+WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
 MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)]+)\)")
 REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(\S+)", re.MULTILINE)
 REF_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\[([^\]]*)\]")
@@ -47,9 +47,6 @@ def strip_code(text: str) -> str:
             out.append("")
             continue
         if in_fence:
-            out.append("")
-            continue
-        if line.startswith("    ") or line.startswith("\t"):
             out.append("")
             continue
         out.append(re.sub(r"`[^`]*`", "", line))
@@ -100,7 +97,7 @@ def extract_links(path: Path, text: str) -> list[Link]:
     for lineno, line in enumerate(clean.splitlines(), 1):
         for m in WIKILINK_RE.finditer(line):
             inner = m.group(1)
-            target = inner.split("|", 1)[0].strip()
+            target = re.split(r"\\?\|", inner, maxsplit=1)[0].strip()
             if "#" in target:
                 name, anchor = target.split("#", 1)
             else:
@@ -127,6 +124,15 @@ def extract_links(path: Path, text: str) -> list[Link]:
             else:
                 target, anchor = dest, ""
             links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
+        for m in re.finditer(r"(?<!!)\[([^\]]+)\](?![\[(])", line):
+            label = m.group(1).strip()
+            if label.lower() in ref_defs and not label.startswith((" ", "x]", "X]")):
+                dest = ref_defs[label.lower()]
+                if "#" in dest:
+                    target, anchor = dest.split("#", 1)
+                else:
+                    target, anchor = dest, ""
+                links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
     return links
 
 
@@ -223,13 +229,40 @@ CATEGORIES = [
 ]
 
 
+SECRET_NAME_RE = re.compile(
+    r"(^\.env(\..*)?$|^\.npmrc$|^\.pypirc$|^credentials|^secrets|\.pem$|\.key$|\.p12$|^id_|\.tfstate)",
+    re.IGNORECASE,
+)
+EXCLUDED_DIRS = {
+    ".git", "node_modules", "vendor", ".venv", "dist", "build", "target",
+    "__pycache__", ".ssh", ".aws",
+}
+LOCK_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock"}
+
+
+def is_secret_path(rel_path: Path) -> bool:
+    return any(
+        part in (".ssh", ".aws") or SECRET_NAME_RE.search(part) for part in rel_path.parts
+    )
+
+
+def is_excluded_path(rel_path: Path) -> bool:
+    if any(part in EXCLUDED_DIRS for part in rel_path.parts):
+        return True
+    if rel_path.name in LOCK_FILES:
+        return True
+    return is_secret_path(rel_path)
+
+
 def lint(root: Path) -> dict[str, list[str]]:
     root = root.resolve()
     findings: dict[str, list[str]] = {c: [] for c in CATEGORIES}
+    if not root.is_dir():
+        raise ValueError(f"ナレッジフォルダが存在しない: {root}")
     wiki = root / "wiki"
-    pages = sorted(wiki.rglob("*.md")) if wiki.is_dir() else []
     if not wiki.is_dir():
-        findings["未確認"].append(f"wiki/ が無い: {root}")
+        raise ValueError(f"wiki/ が無い: {root}")
+    pages = sorted(wiki.rglob("*.md"))
     by_stem: dict[str, list[Path]] = defaultdict(list)
     for p in pages:
         by_stem[p.stem].append(p)
@@ -305,6 +338,12 @@ def lint(root: Path) -> dict[str, list[str]]:
         resolved = (link.source.parent / dest).resolve()
         # 出典リンク（台帳）
         if re.fullmatch(r"sources(-[^/]+)?\.md", Path(dest).name) and link.anchor:
+            if not re.fullmatch(r"s-\d+", link.anchor, re.IGNORECASE):
+                if resolved.is_file() and not anchor_ok(link.anchor, headings_of(read_text(resolved))):
+                    findings["リンク切れ"].append(f"{src_rel} {dest}#{link.anchor} の見出しが無い")
+                elif not resolved.exists():
+                    findings["リンク切れ"].append(f"{src_rel} {dest} が存在しない")
+                continue
             sid = link.anchor.upper()
             recs = by_id.get(sid, [])
             if not recs:
@@ -341,6 +380,8 @@ def lint(root: Path) -> dict[str, list[str]]:
                 )
 
     # index 未掲載・孤立
+    if not index_path.is_file():
+        findings["index 未掲載ページ"].append("wiki/index.md が無い")
     for p in pages:
         if p in (index_path, log_path):
             continue
@@ -407,11 +448,17 @@ def lint(root: Path) -> dict[str, list[str]]:
             else:
                 op = Path(origin).expanduser()
                 if not op.is_absolute():
-                    op = root / op
-                if not op.exists():
+                    if not (root / op).exists():
+                        findings["未確認"].append(
+                            f"{r.sid} reference先の相対パスの基準が不明で未確認: {origin}"
+                        )
+                elif not op.exists():
                     findings["警告（reference 先の不存在）"].append(
                         f"{r.sid} {origin} が存在しない"
                     )
+        if method in ("copy", "extract") and storage and storage != "なし":
+            if not (root / storage).exists():
+                findings["リンク切れ"].append(f"{r.sid} 保管先 {storage} が存在しない")
         hash_value = r.field("ハッシュ")
         hm = HASH_RE.search(hash_value or "")
         if hm:
@@ -423,11 +470,13 @@ def lint(root: Path) -> dict[str, list[str]]:
                 target = op if op.is_absolute() else root / op
             if target is None or not target.is_file():
                 findings["未確認"].append(f"{r.sid} ハッシュ照合先を確認できない")
-            elif sha256_of(target).lower() != hm.group(1).lower():
-                findings["警告（ハッシュ不一致）"].append(
-                    f"{r.sid} {rel(target) if target.is_relative_to(root) else target} "
-                    f"記録 {hm.group(1).lower()} / 実測 {sha256_of(target)}"
-                )
+            else:
+                actual_hash = sha256_of(target)
+                if actual_hash.lower() != hm.group(1).lower():
+                    findings["警告（ハッシュ不一致）"].append(
+                        f"{r.sid} {rel(target) if target.is_relative_to(root) else target} "
+                        f"記録 {hm.group(1).lower()} / 実測 {actual_hash}"
+                    )
         elif hash_value:
             findings["未確認"].append(f"{r.sid} ハッシュ不明のため未確認")
 
@@ -438,44 +487,57 @@ def lint(root: Path) -> dict[str, list[str]]:
                 findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
                     f"{r.sid} マニフェスト {md_link_dest(manifest_value)} が存在しない"
                 )
-                continue
-            rows = parse_manifest_rows(mpath)
+                rows = []
+            rows = parse_manifest_rows(mpath) if mpath.is_file() else []
             # 実ファイルの基準: 保管先フォルダがあればそれ、無ければ元の場所
             base: Path | None = None
+            base_is_storage = False
             if storage and storage != "なし" and (root / storage).is_dir():
                 base = root / storage
+                base_is_storage = True
             elif origin and not URL_RE.match(origin):
                 op = Path(origin).expanduser()
                 op = op if op.is_absolute() else root / op
                 if op.is_dir():
                     base = op
-            if base is None:
+            if not mpath.is_file():
+                pass
+            elif base is None:
                 findings["未確認"].append(f"{r.sid} マニフェスト照合先を確認できない")
-                continue
-            listed = {row["path"] for row in rows}
-            actual = {
-                str(p.relative_to(base))
-                for p in base.rglob("*")
-                if p.is_file() and ".git" not in p.parts
-            }
-            for missing in sorted(listed - actual):
-                findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
-                    f"{r.sid} マニフェストの {missing} が実ファイルに無い"
-                )
-            for added in sorted(actual - listed):
-                findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
-                    f"{r.sid} 実ファイル {added} がマニフェストに無い"
-                )
-            for row in rows:
-                hm2 = HASH_RE.search(row["hash"] or "")
-                fpath = base / row["path"]
-                if hm2 and fpath.is_file():
-                    if sha256_of(fpath).lower() != hm2.group(1).lower():
-                        findings["警告（ハッシュ不一致）"].append(
-                            f"{r.sid} {row['path']} 記録 {hm2.group(1).lower()} / 実測 {sha256_of(fpath)}"
+            else:
+                listed = {row["path"] for row in rows}
+                for missing in sorted(listed):
+                    if not (base / missing).exists():
+                        findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
+                            f"{r.sid} マニフェストの {missing} が実ファイルに無い"
                         )
-                elif not hm2:
-                    findings["未確認"].append(f"{r.sid} {row['path']} ハッシュ不明のため未確認")
+                if base_is_storage:
+                    # copy保管フォルダは対象範囲そのものなので追加も照合する。
+                    # reference先は対象範囲・除外条件を解釈できないため全列挙しない。
+                    actual = {
+                        str(p.relative_to(base))
+                        for p in base.rglob("*")
+                        if p.is_file() and not is_excluded_path(p.relative_to(base))
+                    }
+                    for added in sorted(actual - listed):
+                        findings["警告（マニフェストのリンク切れ・ファイルの追加や削除）"].append(
+                            f"{r.sid} 実ファイル {added} がマニフェストに無い"
+                        )
+                else:
+                    findings["未確認"].append(
+                        f"{r.sid} マニフェストの追加ファイルは対象範囲・除外条件のため未確認"
+                    )
+                for row in rows:
+                    hm2 = HASH_RE.search(row["hash"] or "")
+                    fpath = base / row["path"]
+                    if hm2 and fpath.is_file():
+                        actual_hash = sha256_of(fpath)
+                        if actual_hash.lower() != hm2.group(1).lower():
+                            findings["警告（ハッシュ不一致）"].append(
+                                f"{r.sid} {row['path']} 記録 {hm2.group(1).lower()} / 実測 {actual_hash}"
+                            )
+                    elif not hm2:
+                        findings["未確認"].append(f"{r.sid} {row['path']} ハッシュ不明のため未確認")
 
         # コード由来の鮮度
         commit = r.field("対象コミット")
@@ -516,7 +578,7 @@ def print_lint(findings: dict[str, list[str]]) -> None:
         if not items:
             print(f"| {cat} | なし |")
         else:
-            joined = "<br>".join(items)
+            joined = "<br>".join(i.replace("|", "\\|") for i in items)
             print(f"| {cat} | {joined} |")
 
 
@@ -533,7 +595,11 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.command == "lint":
-        findings = lint(Path(args.root))
+        try:
+            findings = lint(Path(args.root))
+        except ValueError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(findings, ensure_ascii=False, indent=2))
         else:
