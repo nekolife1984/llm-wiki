@@ -256,6 +256,7 @@ CATEGORIES = [
     "警告（台帳の分割目安超過）",
     "警告（コード由来ページの鮮度・消えたファイルに由来する記述）",
     "警告（完全削除済みIDへの参照）",
+    "情報（タグ）",
     "未確認",
 ]
 
@@ -304,6 +305,97 @@ def is_excluded_path(rel_path: Path) -> bool:
     if rel_path.name in LOCK_FILES:
         return True
     return is_secret_path(rel_path)
+
+
+def _clean_tag(value: str) -> str:
+    """フロントマターやSCHEMAのタグ表記から引用符等を取り除く。"""
+    value = re.split(r"\s+#", value.strip(), maxsplit=1)[0].strip().strip(",")
+    value = value.strip("*").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    return value.strip("`").strip()
+
+
+def parse_frontmatter_tags(text: str) -> list[str]:
+    """先頭フロントマターの tags を、ブロック形式・インライン形式の両方で読む。
+
+    フロントマターは任意で形式検証もしないため、読めない形は単に拾わない。
+    同じページ内の重複は1件として数える。
+    """
+    if not text.startswith("---"):
+        return []
+    end = text.find("\n---", 3)
+    if end < 0:
+        return []
+    tags: list[str] = []
+    in_tags = False
+    for line in text[3:end].splitlines():
+        m = re.match(r"^tags\s*:\s*(.*)$", line)
+        if m:
+            in_tags = True
+            rest = re.split(r"\s+#", m.group(1).strip(), maxsplit=1)[0].strip()
+            if rest:
+                if rest.startswith("[") and rest.endswith("]"):
+                    rest = rest[1:-1]
+                tags.extend(_clean_tag(v) for v in rest.split(","))
+            continue
+        if in_tags:
+            item = re.match(r"^\s*[-*]\s+(.+?)\s*$", line)
+            if item:
+                tags.append(_clean_tag(item.group(1)))
+                continue
+            if re.match(r"^\S", line):
+                in_tags = False
+    seen: set[str] = set()
+    result: list[str] = []
+    for tag in tags:
+        if tag and tag not in seen:
+            seen.add(tag)
+            result.append(tag)
+    return result
+
+
+def parse_schema_tags(text: str) -> set[str]:
+    """SCHEMA.md のタグ一覧を読む。
+
+    次の2形式を拾う。どちらも無ければ空集合を返し、未知タグ判定はしない。
+    - `## タグ一覧` の下の箇条書き（`認証` または `認証 — 説明`）
+    - `- タグ一覧: 認証、運用` の1行形式
+    """
+    tags: set[str] = set()
+    in_section = False
+    section_level = 0
+    for line in text.splitlines():
+        heading = re.match(r"^(#{1,6})\s+(.*?)\s*$", line)
+        if heading:
+            level = len(heading.group(1))
+            if "タグ一覧" in heading.group(2):
+                in_section = True
+                section_level = level
+            elif in_section and level <= section_level:
+                in_section = False
+            continue
+        inline = re.match(r"^\s*[-*]\s*タグ一覧\s*[:：]\s*(.+?)\s*$", line)
+        if inline:
+            for value in re.split(r"[、,]", inline.group(1)):
+                tag = _clean_tag(value)
+                if tag and tag not in ("（まだ無い）", "まだ無い", "なし"):
+                    tags.add(tag)
+            continue
+        if in_section:
+            item = re.match(r"^\s*[-*]\s+(.+?)\s*$", line)
+            if not item:
+                continue
+            value = item.group(1).strip()
+            backtick = re.match(r"^`([^`]+)`", value)
+            if backtick:
+                value = backtick.group(1)
+            else:
+                value = re.split(r"\s+(?:—|–|-)\s+|[:：]", value, maxsplit=1)[0]
+            tag = _clean_tag(value)
+            if tag and tag not in ("（まだ無い）", "まだ無い", "なし"):
+                tags.add(tag)
+    return tags
 
 
 def lint(root: Path) -> dict[str, list[str]]:
@@ -493,6 +585,26 @@ def lint(root: Path) -> dict[str, list[str]]:
                 findings["警告（完全削除済みIDへの参照）"].append(
                     f"{rel(p)} フロントマターの {sid} は完全削除済みのため出典参照を外す"
                 )
+
+    # タグ（任意項目。未知・単独使用を情報として報告するだけで、検証ゲートにしない）
+    tag_pages: dict[str, list[Path]] = defaultdict(list)
+    for p in pages:
+        if p in (index_path, log_path):
+            continue
+        for tag in parse_frontmatter_tags(texts[p]):
+            tag_pages[tag].append(p)
+    schema_path = root / "SCHEMA.md"
+    schema_tags = parse_schema_tags(read_text(schema_path)) if schema_path.is_file() else set()
+    for tag in sorted(tag_pages):
+        used_in = ", ".join(rel(p) for p in tag_pages[tag])
+        if schema_tags and tag not in schema_tags:
+            findings["情報（タグ）"].append(
+                f"タグ「{tag}」はSCHEMA.mdのタグ一覧に無い: {used_in}"
+            )
+        if len(tag_pages[tag]) == 1:
+            findings["情報（タグ）"].append(
+                f"タグ「{tag}」は1ページだけに使われている: {used_in}"
+            )
 
     # 台帳の大きさ
     limit_count, limit_lines = 200, 2000
@@ -862,10 +974,15 @@ def schema_template(link_style: str, theme: str) -> str:
 - copy した資料は raw/ にID付きファイル名で保存し、書き換えない
 - 付随画像は raw/assets/、作り直せる抽出テキストは raw/extracts/ に置く。抽出テキストとマニフェストにも台帳IDを付ける
 - 新規ページを作る前にページ名と別名（任意の `aliases` を含む）で既存ページを探す。別名の衝突に注意し、ページリンクは link_style に従う
+- 検索用タグはフロントマターの任意項目 `tags` とし、分類を横断するテーマに1ページに5個程度まで（通常2〜5個）付ける。新しいタグの前に既存タグを検索して再利用を優先し、よく使うタグは末尾のタグ一覧へ記録する。別名・略称は `aliases` に入れ、分類と重複するだけのタグは付けない
 - 出典は既定では各ページ末尾に台帳IDへのリンクと根拠箇所（節・ページ番号など）を残す。フロントマターは任意とし、フロントマターだけに台帳IDと根拠箇所を残してもよい
 - フォルダ指定の取り込みでは資料を移動せず、マニフェストで変更と未取り込み範囲を照合する。部分取り込みは同じ版のIDで指定範囲の未取り込み部分（指定がなければ残り全て）を取り込む。inbox は設けない
 - ソースコードはコードの地図と意図を残す形で取り込み、コードの転載や関数仕様の写しはしない。秘密情報を含むファイルは読まず記録しない。台帳にはブランチ・対象コミット・取り込み範囲を記録する
 - 削除は種類で分ける。ページ削除は参照を直して記録し、資料の取り下げは台帳記録を残して状態を変え、台帳IDは再利用しない。個人情報・秘密情報の完全削除では内容を記録に残さない
+
+## タグ一覧
+
+- （まだ無い）
 """
 
 
@@ -1191,7 +1308,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(findings, ensure_ascii=False, indent=2))
         else:
             print_lint(findings)
-        if args.strict and any(findings[c] for c in CATEGORIES if c != "未確認"):
+        if args.strict and any(findings[c] for c in CATEGORIES if c not in ("未確認", "情報（タグ）")):
             return 1
         return 0
     if args.command == "scan":
