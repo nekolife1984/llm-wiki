@@ -134,7 +134,7 @@ class LintTest(unittest.TestCase):
         self.assertTrue(paths["raw/S-001-a.md"]["filename_match"])
         # 行の本文は返さない
         for hit in result["hits"]:
-            self.assertEqual(set(hit), {"path", "filename_match", "lines"})
+            self.assertEqual(set(hit), {"path", "filename_match", "lines", "content_unsearched"})
         self.assertEqual(result["skipped_secret_files"], 0)
 
     def test_refs_skips_secret_content_and_finds_encoded(self):
@@ -179,6 +179,23 @@ class LintTest(unittest.TestCase):
         self.assertEqual(findings["リンク切れ"], [])
         self.assertEqual(findings["警告（ハッシュ不一致）"], [])
         self.assertTrue(any("S-002" in x for x in findings["警告（完全削除済みIDへの参照）"]))
+
+
+    def test_refs_encodings_and_unsearched_filename_match(self):
+        (self.base / "raw/utf16.txt").write_bytes("概念Aの記録\n".encode("utf-16"))
+        (self.base / "raw/euc.txt").write_bytes("概念Aの記録\n".encode("euc_jp"))
+        write(self.base / "wiki/concepts/概念B.md", "# 概念B\n\n[概念A](%E6%a6%82%E5%bf%b5A.md) と [S-001](../../sources.md#s-001)。\n")
+        write(self.base / "raw/概念A資料.pdf", "概念A\n")
+        write(self.base / "raw/data.json", '{"name": "\\u6982\\u5ff5A"}\n')
+        result = llm_wiki.find_refs(self.base, ["概念A", "S-001"])
+        paths = {h["path"]: h for h in result["hits"]}
+        self.assertIn("raw/utf16.txt", paths)
+        self.assertIn("raw/euc.txt", paths)
+        self.assertIn("wiki/concepts/概念B.md", paths)
+        self.assertIn("raw/data.json", paths)
+        self.assertTrue(paths["raw/概念A資料.pdf"]["filename_match"])
+        self.assertTrue(paths["raw/概念A資料.pdf"]["content_unsearched"])
+        self.assertEqual(result["unsearched"].get(".pdf"), 1)
 
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):

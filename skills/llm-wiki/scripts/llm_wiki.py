@@ -401,7 +401,7 @@ def lint(root: Path) -> dict[str, list[str]]:
                 findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
                     f"{src_rel} {sid} が台帳に無い"
                 )
-            elif any(r.field("取り込み状態").startswith("完全削除済み") for r in recs):
+            elif any(bool(re.match(r"完全削除済み([（\s]|$)", r.field("取り込み状態"))) for r in recs):
                 findings["警告（完全削除済みIDへの参照）"].append(
                     f"{src_rel} {sid} は完全削除済みのため出典参照を外す"
                 )
@@ -478,7 +478,7 @@ def lint(root: Path) -> dict[str, list[str]]:
 
     # 完全削除済みIDへのフロントマター参照
     purged_ids = {
-        r.sid for r in records if r.field("取り込み状態").startswith("完全削除済み")
+        r.sid for r in records if bool(re.match(r"完全削除済み([（\s]|$)", r.field("取り込み状態")))
     }
     if purged_ids:
         for p in pages:
@@ -511,7 +511,7 @@ def lint(root: Path) -> dict[str, list[str]]:
 
     # reference・ハッシュ・マニフェスト
     for r in records:
-        if r.field("取り込み状態").startswith(("取り下げ", "完全削除済み")):
+        if re.match(r"(取り下げ|完全削除済み)([（\s]|$)", r.field("取り込み状態")):
             continue
         method = r.field("方式")
         origin = r.field("元の場所")
@@ -957,11 +957,53 @@ def search_ledger(root: Path, query: str) -> list[dict]:
 
 
 TEXT_EXTS = {
-    ".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini",
-    ".conf", ".csv", ".tsv", ".html", ".htm", ".xml", ".svg", ".py", ".js",
-    ".ts", ".tsx", ".jsx", ".rb", ".go", ".rs", ".java", ".c", ".h", ".cpp",
-    ".cs", ".php", ".sh", ".log", ".eml", ".vcf", ".ics", ".rst", ".tex", "",
+    ".md", ".markdown", ".mdx", ".txt", ".json", ".ipynb", ".yaml", ".yml",
+    ".toml", ".ini", ".conf", ".csv", ".tsv", ".html", ".htm", ".xml", ".svg",
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".rb", ".go", ".rs", ".java", ".c",
+    ".h", ".cpp", ".cs", ".php", ".sh", ".sql", ".log", ".eml", ".vcf", ".ics",
+    ".rst", ".tex", "",
 }
+
+
+def _decode_candidates(raw: bytes) -> list[str]:
+    """厳密に復号できた文字コード候補のテキストを返す（空なら未検索）。"""
+    for bom, encoding in (
+        (b"\xff\xfe\x00\x00", "utf-32"),
+        (b"\x00\x00\xfe\xff", "utf-32"),
+        (b"\xff\xfe", "utf-16"),
+        (b"\xfe\xff", "utf-16"),
+        (b"\xef\xbb\xbf", "utf-8-sig"),
+    ):
+        if raw.startswith(bom):
+            try:
+                return [raw.decode(encoding)]
+            except UnicodeDecodeError:
+                return []
+    try:
+        return [raw.decode("utf-8")]
+    except UnicodeDecodeError:
+        pass
+    texts = []
+    for encoding in ("cp932", "euc_jp", "iso2022_jp"):
+        try:
+            texts.append(raw.decode(encoding))
+        except UnicodeDecodeError:
+            continue
+    return texts
+
+
+def _line_variants(line: str) -> list[str]:
+    variants = [unicodedata.normalize("NFC", line)]
+    decoded = unquote(line)
+    if decoded != line:
+        variants.append(unicodedata.normalize("NFC", decoded))
+    if "\\u" in line:
+        variants.append(re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)),
+            unicodedata.normalize("NFC", line),
+        ))
+    return [v.casefold() for v in variants]
 
 
 def find_refs(root: Path, terms: list[str]) -> dict:
@@ -969,21 +1011,16 @@ def find_refs(root: Path, terms: list[str]) -> dict:
 
     一致した行の本文は返さない（パスと行番号だけ）。
     秘密情報を含む名前のファイルは中身を開かず、件数だけを数える。
-    ファイル名自体が検索語に一致する場合はパスを報告する。
-    パーセントエンコードされた表記も探す。
+    ファイル名自体が検索語に一致する場合はパスを報告し、中身未確認も併記する。
+    パーセントエンコード（大小混在・NFD含む）とJSONのunicodeエスケープも探す。
+    中身を検索していないファイルは拡張子別に数え、黙って落とさない。
     """
     if not root.is_dir():
         raise ValueError(f"ナレッジフォルダが見つからない: {root}")
-    needles = []
-    for term in terms:
-        term = term.strip()
-        if not term:
-            continue
-        needles.append(unicodedata.normalize("NFC", term))
-        encoded = quote(term, safe="")
-        if encoded != term:
-            needles.append(encoded)
-            needles.append(encoded.lower())
+    needles = [
+        unicodedata.normalize("NFC", t.strip()).casefold()
+        for t in terms if t.strip()
+    ]
     if not needles:
         raise ValueError("検索語が空")
     import os
@@ -1010,34 +1047,42 @@ def find_refs(root: Path, terms: list[str]) -> dict:
             if path.is_symlink() or not stat_mod.S_ISREG(path.lstat().st_mode):
                 unsearched["シンボリックリンク・通常ファイル以外"] += 1
                 continue
-            filename_match = any(
-                n in unicodedata.normalize("NFC", str(rel_path)) for n in needles
-            )
+            name_variants = _line_variants(str(rel_path))
+            filename_match = any(n in v for n in needles for v in name_variants)
             lines: list[int] = []
+            content_unsearched = False
             if is_secret_path(rel_path):
-                if not filename_match:
-                    skipped_secret += 1
-                    continue
+                skipped_secret += 1
+                content_unsearched = True
             elif path.suffix.lower() in TEXT_EXTS:
                 try:
                     raw = path.read_bytes()
                 except OSError:
                     unsearched["読めないファイル"] += 1
-                    raw = b""
-                try:
-                    text = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    text = raw.decode("cp932", errors="replace")
-                for lineno, line in enumerate(text.splitlines(), 1):
-                    if any(n in unicodedata.normalize("NFC", line) for n in needles):
-                        lines.append(lineno)
-            elif not filename_match:
+                    content_unsearched = True
+                    raw = None
+                if raw is not None:
+                    texts = _decode_candidates(raw)
+                    if not texts:
+                        unsearched["文字コード不明"] += 1
+                        content_unsearched = True
+                    matched: set[int] = set()
+                    for text in texts:
+                        for lineno, line in enumerate(text.splitlines(), 1):
+                            if any(
+                                n in v for n in needles for v in _line_variants(line)
+                            ):
+                                matched.add(lineno)
+                    lines = sorted(matched)
+            else:
                 unsearched[path.suffix.lower() or "(拡張子なし)"] += 1
+                content_unsearched = True
             if filename_match or lines:
                 hits.append({
                     "path": str(rel_path),
                     "filename_match": filename_match,
                     "lines": lines,
+                    "content_unsearched": content_unsearched,
                 })
     return {
         "hits": hits,
@@ -1230,6 +1275,8 @@ def main(argv: list[str] | None = None) -> int:
                     parts.append("ファイル名が一致")
                 if hit["lines"]:
                     parts.append("行: " + "、".join(str(n) for n in hit["lines"]))
+                if hit.get("content_unsearched"):
+                    parts.append("中身未確認")
                 print(f"- {hit['path']}（{' / '.join(parts)}）")
             if result["skipped_secret_files"]:
                 print(f"- 中身を開かなかった秘密情報ファイル: {result['skipped_secret_files']}件（件数のみ）")
