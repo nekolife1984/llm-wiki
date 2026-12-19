@@ -3,17 +3,10 @@
 この台帳は保管方式のサンプルである。
 元の場所は説明用の架空のパスで、copy と extract の保管先は実ファイルを用意している。
 
-## S-001
+## 分割先
 
-- タイトル: 認証設計ガイド
-- 方式: copy
-- 元の場所: /sample/docs/auth-guide.md
-- 保管先: [raw/S-001-auth-guide.md](raw/S-001-auth-guide.md)
-- 取得日: 2026-12-19
-- サイズ: 465 bytes
-- ハッシュ: SHA-256 f083b505778d96653abc95d5abe34285e99c64ca6817a322b6481a72162c8628
-- 更新日時: 不明
-- 取り込み状態: 取り込み済み
+- sources.md（当ファイル） — S-002〜S-006、現行・未処理の記録
+- [sources-archive.md](sources-archive.md) — S-001、取り込み済みの旧版
 
 ## S-002
 
@@ -64,3 +57,13 @@
 - ハッシュ: SHA-256 9952d8adbfd1f0b24d43fd98072d0747a2eeff1f37a3db95ba1ba43612ab25c5
 - 更新日時: 不明
 - 取り込み状態: 取り込み済み
+
+## S-006
+
+- タイトル: 認証資料集
+- 方式: copy
+- 元の場所: /sample/docs/auth-docs/
+- 保管先: [raw/S-006-auth-docs/](raw/S-006-auth-docs/)
+- 取得日: 2026-12-21
+- マニフェスト: [raw/manifests/S-006-auth-docs-manifest.md](raw/manifests/S-006-auth-docs-manifest.md)
+- 取り込み状態: 未処理
