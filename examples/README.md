@@ -14,13 +14,14 @@ wikilink 形式のサンプルである。
 | 矛盾する主張 | [リフレッシュトークンの再利用をめぐる矛盾](wiki/concepts/リフレッシュトークン.md#再利用をめぐる矛盾) — S-004 と S-005 の両論と根拠。[概要](wiki/overview.md) — 未解決の問い |
 | reference / extract | [S-002](sources.md#s-002) — 保管先なしの未処理 reference。[S-003](sources.md#s-003) — PDF 原本への参照と [抽出テキスト](raw/extracts/S-003-token-security.md)。両者の原本は架空で、S-003 の原本照合は未確認 |
 | フォルダ資料 | [S-006](sources.md#s-006) — 2ファイルを1件で登録し、[マニフェスト](raw/manifests/S-006-auth-docs-manifest.md) にハッシュ・範囲などを記録。統合前の未処理状態 |
+| コード取り込み | [S-007](sources.md#s-007) — リポジトリを1件で登録し、対象コミットと範囲を記録。[マニフェスト](raw/manifests/S-007-auth-service-manifest.md) と [認証サービスのアーキテクチャ](wiki/syntheses/認証サービスのアーキテクチャ.md) — 責務と見るべき場所だけを残し、コードは転載しない |
 | 台帳の分割 | [入口](sources.md) と [アーカイブ](sources-archive.md) — 旧版 S-001 を移し、セッショントークンの出典リンクを付け替えた例 |
 | 作業の経緯 | [ログ](wiki/log.md) — 改訂版で更新したページと、矛盾を併記した理由 |
 | lint | [報告例](lint-report.md) — index にのみ掲載された認証監査ログの孤立、未解決の矛盾、reference 先の不存在など |
-| query | [回答例](query-examples.md) — 根拠がある質問、両論がある質問、wiki に無い質問 |
+| query | [回答例](query-examples.md) — 根拠がある質問、両論がある質問、コード由来の質問、wiki に無い質問 |
 
 分割前後の台帳の書き方は [分割形式](../skills/llm-wiki/references/format.md#台帳の分割形式) を参照する。
-分割後も S-001 から S-006 までの全IDを検索して採番するため、次の新規IDは S-007 になる。
+分割後も S-001 から S-007 までの全IDを検索して採番するため、次の新規IDは S-008 になる。
 
 `README.md`・`lint-report.md`・`query-examples.md` は説明・回答・報告のサンプルであり、wiki ページではないため `wiki/` の外に置いている。index や孤立ページの点検対象には含めない。
 
