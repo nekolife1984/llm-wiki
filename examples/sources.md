@@ -5,7 +5,7 @@
 
 ## 分割先
 
-- sources.md（当ファイル） — S-002〜S-006、現行・未処理の記録
+- sources.md（当ファイル） — S-002〜S-007、現行・未処理の記録
 - [sources-archive.md](sources-archive.md) — S-001、取り込み済みの旧版
 
 ## S-002
@@ -67,3 +67,17 @@
 - 取得日: 2026-12-21
 - マニフェスト: [raw/manifests/S-006-auth-docs-manifest.md](raw/manifests/S-006-auth-docs-manifest.md)
 - 取り込み状態: 未処理
+
+## S-007
+
+- タイトル: 認証サービス（リポジトリ）
+- 方式: reference
+- 元の場所: /sample/repos/auth-service/
+- 保管先: なし
+- 取得日: 2026-12-22（サンプル）
+- ブランチ: main
+- 対象コミット: 0123456789abcdef0123456789abcdef01234567（サンプル）
+- 取り込み範囲: src/auth/ と docs/
+- 除外: 生成物・依存ライブラリ・ロックファイル・バイナリ・秘密情報を含むファイル
+- マニフェスト: [raw/manifests/S-007-auth-service-manifest.md](raw/manifests/S-007-auth-service-manifest.md)
+- 取り込み状態: 部分取り込み（src/auth/ と docs/ 取り込み済み、src/billing/ 未取り込み）
