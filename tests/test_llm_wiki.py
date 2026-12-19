@@ -210,6 +210,17 @@ class LintTest(unittest.TestCase):
         self.assertIn("raw/name.json", paths)
         self.assertIn("raw/概念Aフォルダ/", paths)
 
+
+    def test_refs_nul_utf8_and_utf16le_japanese_no_nul(self):
+        (self.base / "raw/nul.txt").write_bytes("概念Aの記録".encode() + b"\x00\n")
+        (self.base / "raw/utf16jp.txt").write_bytes("概念概念".encode("utf-16-le"))
+        write(self.base / "raw/full.json", '{"id": "\\uff33-001"}\n')
+        result = llm_wiki.find_refs(self.base, ["概念A", "概念", "S-001"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("raw/nul.txt", paths)
+        self.assertIn("raw/utf16jp.txt", paths)
+        self.assertIn("raw/full.json", paths)
+
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):
             llm_wiki.lint(self.base / "nope")

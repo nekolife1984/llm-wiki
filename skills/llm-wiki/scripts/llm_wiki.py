@@ -8,6 +8,7 @@ Python 標準ライブラリのみで動く。既定は読み取り専用で報�
 from __future__ import annotations
 
 import argparse
+import codecs
 import fnmatch
 import hashlib
 import json
@@ -965,46 +966,50 @@ TEXT_EXTS = {
 }
 
 
-def _decode_candidates(raw: bytes) -> list[str]:
-    """厳密に復号できた文字コード候補のテキストを返す（空なら未検索）。"""
-    for bom, encoding in (
-        (b"\xff\xfe\x00\x00", "utf-32"),
-        (b"\x00\x00\xfe\xff", "utf-32"),
-        (b"\xff\xfe", "utf-16"),
-        (b"\xfe\xff", "utf-16"),
-        (b"\xef\xbb\xbf", "utf-8-sig"),
-    ):
-        if raw.startswith(bom):
-            try:
-                return [raw.decode(encoding)]
-            except UnicodeDecodeError:
-                return []
+def _plausible_text(text):
+    if not text:
+        return False
+    bad = sum(
+        1 for ch in text
+        if (ord(ch) < 0x20 and ch not in "\n\r\t")
+        or 0xD800 <= ord(ch) <= 0xDFFF
+        or 0xE000 <= ord(ch) <= 0xF8FF
+    )
+    return bad / len(text) <= 0.05
+
+
+def _decode_candidates(raw):
+    """厳密に復号できた候補をすべて返す。空なら文字コード不明として未検索に数える。
+
+    早期リターンしない。NUL入りUTF-8やBOMなしUTF-16のように、
+    別の文字コードとして偶然復号できてしまうファイルでも、
+    本来の候補を検索対象から外さないため。
+    """
+    if raw.startswith(codecs.BOM_UTF32_LE) or raw.startswith(codecs.BOM_UTF32_BE):
+        encodings = ("utf-32",)
+    elif raw.startswith(codecs.BOM_UTF16_LE) or raw.startswith(codecs.BOM_UTF16_BE):
+        encodings = ("utf-16",)
+    elif raw.startswith(codecs.BOM_UTF8):
+        encodings = ("utf-8-sig",)
+    else:
+        encodings = (
+            "utf-8", "cp932", "euc_jp", "iso2022_jp",
+            "utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be",
+        )
     texts = []
-    if b"\x1b" in raw:
+    for encoding in encodings:
+        if encoding == "iso2022_jp" and b"\x1b" not in raw:
+            continue
         try:
-            texts.append(raw.decode("iso2022_jp"))
-        except UnicodeDecodeError:
-            pass
-    if b"\x00" in raw:
-        for encoding in ("utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be"):
-            try:
-                texts.append(raw.decode(encoding))
-            except UnicodeDecodeError:
-                continue
-        if texts:
-            return texts
-    try:
-        texts.append(raw.decode("utf-8"))
-        return texts
-    except UnicodeDecodeError:
-        pass
-    for encoding in ("cp932", "euc_jp", "iso2022_jp"):
-        try:
-            texts.append(raw.decode(encoding))
+            text = raw.decode(encoding)
         except UnicodeDecodeError:
             continue
+        if encoding.startswith(("utf-16", "utf-32")) and encoding not in ("utf-16", "utf-32"):
+            if not _plausible_text(text):
+                continue
+        if text not in texts:
+            texts.append(text)
     return texts
-
 
 def _line_variants(line: str) -> list[str]:
     variants = [
@@ -1030,6 +1035,7 @@ def _line_variants(line: str) -> list[str]:
             text,
         )
         variants.append(unicodedata.normalize("NFC", text))
+        variants.append(unicodedata.normalize("NFKC", text))
     return [v.casefold() for v in variants]
 
 
