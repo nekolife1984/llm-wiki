@@ -234,6 +234,27 @@ class ScanManifestTest(unittest.TestCase):
         self.assertIn("ブランチ: main", text)
         self.assertIn(str(self.repo.resolve()), text)
 
+    def test_normal_token_code_included_and_known_secrets_excluded(self):
+        write(self.repo / "src/token-store.ts", "export {}\n")
+        write(self.repo / "docs/token-design.md", "# design\n")
+        for name in (".pgpass", "kubeconfig", "service-account.json", "wp-config.php", "auth.json"):
+            write(self.repo / name, "x\n")
+        write(self.repo / "sub/.docker/config.json", "{}\n")
+        write(self.repo / "ファイル一覧.md", "x\n")
+        write(self.repo / "a---b.md", "x\n")
+        included, _ = llm_wiki.scan_folder(self.repo)
+        names = [str(p) for p in included]
+        self.assertIn("src/token-store.ts", names)
+        self.assertIn("docs/token-design.md", names)
+        for name in (".pgpass", "kubeconfig", "service-account.json", "wp-config.php", "auth.json", "sub/.docker/config.json"):
+            self.assertNotIn(name, names)
+        text = llm_wiki.render_manifest(self.repo, included, llm_wiki.Counter(), "S-001")
+        manifest = Path(self.tmp.name) / "m.md"
+        manifest.write_text(text, encoding="utf-8")
+        result = llm_wiki.check_manifest(self.repo, manifest)
+        self.assertEqual(result["追加"], [])
+        self.assertEqual(result["削除"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

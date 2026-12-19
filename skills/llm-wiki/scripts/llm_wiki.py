@@ -221,10 +221,14 @@ def parse_manifest_rows(path: Path) -> list[dict[str, str]]:
     rows = []
     for line in read_text(path).splitlines():
         line = line.strip()
-        if not line.startswith("|") or "---" in line:
+        if not line.startswith("|"):
             continue
         cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip("|"))]
-        if len(cells) < 3 or cells[0].startswith("ファイル"):
+        if len(cells) < 3:
+            continue
+        if cells[0] == "ファイル（資料ルートからの相対パス）":
+            continue
+        if all(re.fullmatch(r":?-{3,}:?", c) for c in cells if c):
             continue
         rows.append(
             {
@@ -255,11 +259,14 @@ CATEGORIES = [
 
 SECRET_NAME_RE = re.compile(
     r"(^\.env(\..*)?$|^\.envrc$|^\.netrc$|^\.git-credentials$|^\.npmrc$|^\.pypirc$"
-    r"|(^|[-_.])(secret|secrets|credentials?|tokens?)([-_.]|$)"
+    r"|^\.pgpass$|^kubeconfig$|^wp-config\.php$|^auth\.json$|^service-account.*\.json$"
     r"|\.pem$|\.key$|\.p12$|\.pfx$|\.jks$|\.keystore$|^id_|\.tfstate|\.tfvars(\.json)?$)",
     re.IGNORECASE,
 )
-SECRET_PATHS = {".docker/config.json", ".kube/config"}
+# token/secret/credentials は、語幹がちょうどその語か、設定・データ系の拡張子の場合だけ秘密扱いにする。
+# token-store.ts や token-design.md のような通常のコード・文書は通す。
+SECRET_WORD_RE = re.compile(r"(^|[-_.])(secrets?|credentials?|tokens?)([-_.]|$)", re.IGNORECASE)
+SECRET_DATA_EXTS = {"", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".conf", ".env"}
 
 
 EXCLUDED_DIRS = {
@@ -270,12 +277,22 @@ LOCK_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", 
 
 
 def is_secret_path(rel_path: Path) -> bool:
-    if str(rel_path) in SECRET_PATHS:
+    parts = rel_path.parts
+    for i in range(len(parts) - 1):
+        if (parts[i], parts[i + 1]) in ((".docker", "config.json"), (".kube", "config")):
+            return True
+    for part in parts:
+        if part in (".ssh", ".aws", ".gnupg"):
+            return True
+        if SECRET_NAME_RE.search(part):
+            return True
+    name = rel_path.name
+    stem = Path(name).stem.lower()
+    if stem in ("secret", "secrets", "credential", "credentials", "token", "tokens"):
         return True
-    return any(
-        part in (".ssh", ".aws", ".gnupg") or SECRET_NAME_RE.search(part)
-        for part in rel_path.parts
-    )
+    if SECRET_WORD_RE.search(name) and Path(name).suffix.lower() in SECRET_DATA_EXTS:
+        return True
+    return False
 
 
 def is_excluded_path(rel_path: Path) -> bool:
@@ -641,7 +658,7 @@ def exclusion_category(rel_path: Path, extra_excludes: list[str]) -> str | None:
     if rel_path.suffix.lower() in BINARY_EXTS:
         return "バイナリ"
     for pattern in extra_excludes:
-        pat = pattern.rstrip("/")
+        pat = pattern.removeprefix("./").rstrip("/")
         if (
             fnmatch.fnmatch(str(rel_path), pat)
             or fnmatch.fnmatch(str(rel_path), pat + "/*")
@@ -740,10 +757,13 @@ def render_manifest(
         f"- 更新日: {today}",
         "- 対象範囲: " + ("フォルダ全体（除外を除く）" if recursive else "フォルダ直下のみ（除外を除く）"),
         "- 除外: " + ("、".join(f"{k} {v}件" for k, v in sorted(excluded.items())) or "なし"),
-        "- 追加の除外指定: " + ("、".join(extra_excludes or []) or "なし"),
-        *([f"- ブランチ: {branch}"] if branch else []),
-        *([f"- 対象コミット: {commit}"] if commit else []),
-        *([f"- 読取対象: {read_target}"] if read_target else []),
+        "- 追加の除外指定: " + ("、".join(
+            "(秘密ファイルの指定)" if is_secret_path(Path(pat)) else pat
+            for pat in (extra_excludes or [])
+        ) or "なし"),
+        f"- ブランチ: {branch or '不明'}",
+        f"- 対象コミット: {commit or '不明'}",
+        f"- 読取対象: {read_target or '不明'}",
         "- ハッシュ方式: SHA-256",
         "",
         "| ファイル（資料ルートからの相対パス） | サイズ | ハッシュ | 更新日時 | 取り込み状態・範囲 |",
