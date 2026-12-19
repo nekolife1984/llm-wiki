@@ -95,9 +95,12 @@ Obsidian 中心なら `link_style: wikilink`、GitHub や通常 Markdown ビュ�
 資料フォルダと取り込み先のナレッジフォルダは別々に指定できます。
 
 フォルダ指定の ingest では、先に資料の一覧・件数・内訳を提示し、サブフォルダや除外対象を確認します。
-一覧とマニフェストの生成・照合は同梱スクリプトでも実行できます（秘密情報を含むファイルは開かず、除外の要約件数だけを出します）。
+初期化・採番・台帳検索と、一覧・マニフェストの生成・照合は同梱スクリプトでも実行できます（秘密情報を含むファイルは開かず、除外の要約件数だけを出します）。
 
 ```sh
+python3 skills/llm-wiki/scripts/llm_wiki.py init <ナレッジフォルダ> --link-style wikilink
+python3 skills/llm-wiki/scripts/llm_wiki.py next-id <ナレッジフォルダ>
+python3 skills/llm-wiki/scripts/llm_wiki.py ledger-search <ナレッジフォルダ> <検索語>
 python3 skills/llm-wiki/scripts/llm_wiki.py scan <資料フォルダ>
 python3 skills/llm-wiki/scripts/llm_wiki.py manifest <資料フォルダ> --check <マニフェスト>
 ```

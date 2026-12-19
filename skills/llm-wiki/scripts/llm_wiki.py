@@ -817,6 +817,120 @@ def check_manifest(
     return result
 
 
+INIT_DIRS = [
+    "raw", "raw/assets", "raw/extracts", "raw/manifests",
+    "wiki", "wiki/concepts", "wiki/entities", "wiki/syntheses",
+]
+
+
+def schema_template(link_style: str, theme: str) -> str:
+    return f"""# この wiki の作法
+
+- テーマ: {theme or "未設定"}
+- link_style: {link_style}
+- 既定の分類は概念（wiki/concepts/）、実体（wiki/entities/）、統合見解（wiki/syntheses/）とする。分類はこのファイルで追加・変更してよい
+- ページ名（拡張子なしのファイル名）は wiki 全体で一意とする
+- 資料は copy / reference / extract の3方式で管理し、直下の sources.md と必要に応じて sources-*.md に資料単位で記録する
+- フォルダ・リポジトリは1件とし、ファイル単位の詳細は raw/manifests/ に置く
+- 台帳の分割の目安は各ファイル200件または2,000行とし、超過は lint で警告する
+- copy した資料は raw/ にID付きファイル名で保存し、書き換えない
+- 付随画像は raw/assets/、作り直せる抽出テキストは raw/extracts/ に置く。抽出テキストとマニフェストにも台帳IDを付ける
+- 新規ページを作る前にページ名と別名（任意の `aliases` を含む）で既存ページを探す。別名の衝突に注意し、ページリンクは link_style に従う
+- 出典は既定では各ページ末尾に台帳IDへのリンクと根拠箇所（節・ページ番号など）を残す。フロントマターは任意とし、フロントマターだけに台帳IDと根拠箇所を残してもよい
+- フォルダ指定の取り込みでは資料を移動せず、マニフェストで変更と未取り込み範囲を照合する。部分取り込みは同じ版のIDで指定範囲の未取り込み部分（指定がなければ残り全て）を取り込む。inbox は設けない
+- ソースコードはコードの地図と意図を残す形で取り込み、コードの転載や関数仕様の写しはしない。秘密情報を含むファイルは読まず記録しない。台帳にはブランチ・対象コミット・取り込み範囲を記録する
+"""
+
+
+def init_templates(link_style: str, theme: str) -> dict[str, str]:
+    overview_link = "[[overview]]" if link_style == "wikilink" else "[overview](overview.md)"
+    return {
+        "SCHEMA.md": schema_template(link_style, theme),
+        "sources.md": "# 出典台帳\n\n## 分割先\n\n- なし\n",
+        "wiki/index.md": (
+            "# 目次\n\n## 概要\n\n"
+            f"- {overview_link} - wiki 全体の統合見解\n\n"
+            "## 概念\n\n（まだ無い）\n\n"
+            "## 実体\n\n（まだ無い）\n\n"
+            "## 統合見解\n\n（まだ無い）\n"
+        ),
+        "wiki/log.md": "# ログ\n",
+        "wiki/overview.md": "# 概要\n\n（まだ資料の取り込みは無い）\n",
+    }
+
+
+def init_wiki(root: Path, link_style: str = "wikilink", theme: str = "") -> dict:
+    """フォルダ構成と雛形を作る。既存のファイル・フォルダには触らない。"""
+    if root.exists() and not root.is_dir():
+        raise ValueError(f"対象がフォルダではない: {root}")
+    templates = init_templates(link_style, theme)
+    conflicts = []
+    for rel in INIT_DIRS:
+        target = root / rel
+        if target.exists() and not target.is_dir():
+            conflicts.append(f"{rel}（フォルダの場所にファイルがある）")
+    for rel in templates:
+        target = root / rel
+        if target.exists() and not target.is_file():
+            conflicts.append(f"{rel}（ファイルの場所にフォルダ等がある）")
+    if conflicts:
+        raise ValueError("同名の衝突があるため何も作らない: " + "、".join(conflicts))
+    created: list[str] = []
+    existing: list[str] = []
+    for rel in INIT_DIRS:
+        target = root / rel
+        if target.is_dir():
+            existing.append(rel + "/")
+        elif target.exists():
+            raise ValueError(f"フォルダを作れない（同名のファイルがある）: {target}")
+        else:
+            target.mkdir(parents=True)
+            created.append(rel + "/")
+    for rel, text in templates.items():
+        target = root / rel
+        if target.exists():
+            existing.append(rel)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8") as fh:
+            fh.write(text)
+        created.append(rel)
+    return {"created": created, "existing": existing}
+
+
+def next_id(root: Path) -> str:
+    if not root.is_dir():
+        raise ValueError(f"ナレッジフォルダが見つからない: {root}")
+    numbers = []
+    for ledger in ledger_files(root):
+        numbers.extend(int(r.sid.split("-")[1]) for r in parse_ledger(ledger))
+    return f"S-{max(numbers, default=0) + 1:03d}"
+
+
+def search_ledger(root: Path, query: str) -> list[dict]:
+    """ID（完全一致）・タイトル・元の場所（部分一致、大文字小文字を区別しない）で記録を抜き出す。"""
+    if not root.is_dir():
+        raise ValueError(f"ナレッジフォルダが見つからない: {root}")
+    q = query.strip().lower()
+    if not q:
+        raise ValueError("検索語が空")
+    hits = []
+    for ledger in ledger_files(root):
+        for record in parse_ledger(ledger):
+            if (
+                q == record.sid.lower()
+                or q in record.field("タイトル").lower()
+                or q in record.field("元の場所").lower()
+            ):
+                hits.append({
+                    "id": record.sid,
+                    "ledger": ledger.name,
+                    "text": f"## {record.sid}\n" + "\n".join(record.raw_lines).strip() + "\n",
+                })
+    return hits
+
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llm_wiki.py", description="llm-wiki 同梱CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -848,6 +962,20 @@ def main(argv: list[str] | None = None) -> int:
     p_manifest.add_argument("--no-recursive", action="store_true", help="サブフォルダを含めない")
     p_manifest.add_argument("--exclude", action="append", default=[], help="追加の除外パターン（複数可）")
     p_manifest.add_argument("--json", action="store_true", help="JSONで出力する（照合時）")
+
+    p_init = sub.add_parser("init", help="ナレッジフォルダの構成と雛形を作る（既存ファイルは上書きしない）")
+    p_init.add_argument("root", help="ナレッジフォルダ")
+    p_init.add_argument("--link-style", choices=["wikilink", "markdown"], default="wikilink", help="リンク形式（既定: wikilink）")
+    p_init.add_argument("--theme", default="", help="テーマ（SCHEMA.md 雛形へ反映）")
+    p_init.add_argument("--json", action="store_true", help="JSONで出力する")
+
+    p_next = sub.add_parser("next-id", help="台帳の次のIDを返す（読み取り専用）")
+    p_next.add_argument("root", nargs="?", default=".", help="ナレッジフォルダ（既定: カレント）")
+
+    p_search = sub.add_parser("ledger-search", help="台帳記録をID・タイトル・元の場所で抜き出す（読み取り専用）")
+    p_search.add_argument("root", help="ナレッジフォルダ")
+    p_search.add_argument("query", help="ID・タイトル・元の場所の検索語")
+    p_search.add_argument("--json", action="store_true", help="JSONで出力する")
 
     args = parser.parse_args(argv)
     if args.command == "lint":
@@ -926,6 +1054,42 @@ def main(argv: list[str] | None = None) -> int:
             print(f"マニフェストを書きました: {out}（{len(included)}件）")
         else:
             print(text, end="")
+        return 0
+    if args.command == "init":
+        try:
+            result = init_wiki(Path(args.root), args.link_style, " ".join(args.theme.split()))
+        except (ValueError, OSError) as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"# 初期化: {args.root}")
+            print()
+            print("- 作成: " + ("、".join(result["created"]) or "なし"))
+            print("- 既存（変更なし）: " + ("、".join(result["existing"]) or "なし"))
+        return 0
+    if args.command == "next-id":
+        try:
+            print(next_id(Path(args.root)))
+        except ValueError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        return 0
+    if args.command == "ledger-search":
+        try:
+            hits = search_ledger(Path(args.root), args.query)
+        except ValueError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(hits, ensure_ascii=False, indent=2))
+        elif not hits:
+            print("該当する記録はありません")
+        else:
+            for hit in hits:
+                print(f"<!-- {hit['ledger']} -->")
+                print(hit["text"])
         return 0
     return 2
 
