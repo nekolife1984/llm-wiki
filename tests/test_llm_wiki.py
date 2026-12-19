@@ -150,6 +150,17 @@ class LintTest(unittest.TestCase):
         self.assertNotIn("node_modules", joined)
         self.assertTrue(any("鮮度" in x for x in findings["未確認"]))
 
+    def test_footnote_and_indented_code(self):
+        write(
+            self.base / "wiki/concepts/概念A.md",
+            "# 概念A\n\n本文[^1]。[[overview]] 参照。\n\n[^1]: 出典の説明文である\n\n"
+            "    [[存在しない例]] と [例](missing.md)\n\n"
+            "- [x] 済んだ項目\n\n[x]: 概念A.md\n",
+        )
+        findings = llm_wiki.lint(self.base)
+        self.assertEqual(findings["リンク切れ"], [])
+        self.assertEqual(findings["未作成ページ候補・意図の要確認"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

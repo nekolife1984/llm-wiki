@@ -14,7 +14,7 @@ import re
 import sys
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote
 
 LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
 FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
@@ -36,6 +36,9 @@ def strip_code(text: str) -> str:
     out = []
     in_fence = False
     fence_marker = ""
+    prev_blank = True
+    in_list = False
+    in_indented_code = False
     for line in text.splitlines():
         stripped = line.lstrip()
         if stripped.startswith("```") or stripped.startswith("~~~"):
@@ -49,6 +52,23 @@ def strip_code(text: str) -> str:
         if in_fence:
             out.append("")
             continue
+        if not line.strip():
+            prev_blank = True
+            out.append("")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        is_list = bool(re.match(r"\s*([-*+]|\d+[.)])\s", line))
+        if indent >= 4 and not is_list and not in_list and (prev_blank or in_indented_code):
+            in_indented_code = True
+            prev_blank = False
+            out.append("")
+            continue
+        in_indented_code = False
+        if is_list:
+            in_list = True
+        elif indent == 0:
+            in_list = False
+        prev_blank = False
         out.append(re.sub(r"`[^`]*`", "", line))
     return "\n".join(out)
 
@@ -93,7 +113,7 @@ class Link:
 def extract_links(path: Path, text: str) -> list[Link]:
     clean = strip_code(text)
     links: list[Link] = []
-    ref_defs = {m.group(1).strip().lower(): m.group(2) for m in REF_DEF_RE.finditer(clean)}
+    ref_defs = {m.group(1).strip().lower(): m.group(2) for m in REF_DEF_RE.finditer(clean) if not m.group(1).strip().startswith("^")}
     for lineno, line in enumerate(clean.splitlines(), 1):
         for m in WIKILINK_RE.finditer(line):
             inner = m.group(1)
@@ -124,9 +144,11 @@ def extract_links(path: Path, text: str) -> list[Link]:
             else:
                 target, anchor = dest, ""
             links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
+        if REF_DEF_RE.match(line):
+            continue
         for m in re.finditer(r"(?<!!)\[([^\]]+)\](?![\[(])", line):
             label = m.group(1).strip()
-            if label.lower() in ref_defs and not label.startswith((" ", "x]", "X]")):
+            if label.lower() in ref_defs and label.lower() not in ("x", "") and not label.startswith("^"):
                 dest = ref_defs[label.lower()]
                 if "#" in dest:
                     target, anchor = dest.split("#", 1)
