@@ -979,11 +979,25 @@ def _decode_candidates(raw: bytes) -> list[str]:
                 return [raw.decode(encoding)]
             except UnicodeDecodeError:
                 return []
+    texts = []
+    if b"\x1b" in raw:
+        try:
+            texts.append(raw.decode("iso2022_jp"))
+        except UnicodeDecodeError:
+            pass
+    if b"\x00" in raw:
+        for encoding in ("utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be"):
+            try:
+                texts.append(raw.decode(encoding))
+            except UnicodeDecodeError:
+                continue
+        if texts:
+            return texts
     try:
-        return [raw.decode("utf-8")]
+        texts.append(raw.decode("utf-8"))
+        return texts
     except UnicodeDecodeError:
         pass
-    texts = []
     for encoding in ("cp932", "euc_jp", "iso2022_jp"):
         try:
             texts.append(raw.decode(encoding))
@@ -993,16 +1007,29 @@ def _decode_candidates(raw: bytes) -> list[str]:
 
 
 def _line_variants(line: str) -> list[str]:
-    variants = [unicodedata.normalize("NFC", line)]
+    variants = [
+        unicodedata.normalize("NFC", line),
+        unicodedata.normalize("NFKC", line),
+    ]
     decoded = unquote(line)
     if decoded != line:
         variants.append(unicodedata.normalize("NFC", decoded))
+        variants.append(unicodedata.normalize("NFKC", decoded))
     if "\\u" in line:
-        variants.append(re.sub(
+        def _pair(m):
+            hi, lo = int(m.group(1), 16), int(m.group(2), 16)
+            return chr(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+        text = re.sub(
+            r"\\u([dD][89aAbB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})",
+            _pair,
+            line,
+        )
+        text = re.sub(
             r"\\u([0-9a-fA-F]{4})",
             lambda m: chr(int(m.group(1), 16)),
-            unicodedata.normalize("NFC", line),
-        ))
+            text,
+        )
+        variants.append(unicodedata.normalize("NFC", text))
     return [v.casefold() for v in variants]
 
 
@@ -1018,7 +1045,7 @@ def find_refs(root: Path, terms: list[str]) -> dict:
     if not root.is_dir():
         raise ValueError(f"ナレッジフォルダが見つからない: {root}")
     needles = [
-        unicodedata.normalize("NFC", t.strip()).casefold()
+        unicodedata.normalize("NFKC", t.strip()).casefold()
         for t in terms if t.strip()
     ]
     if not needles:
@@ -1034,6 +1061,14 @@ def find_refs(root: Path, terms: list[str]) -> dict:
         rel_dir = current.relative_to(root)
         keep = []
         for d in sorted(dirnames):
+            rel_d = rel_dir / d
+            if any(n in v for n in needles for v in _line_variants(str(rel_d))):
+                hits.append({
+                    "path": str(rel_d) + "/",
+                    "filename_match": True,
+                    "lines": [],
+                    "content_unsearched": True,
+                })
             if d in (".git", ".hg", ".svn", "__pycache__"):
                 unsearched[f"{d}/（内部フォルダ）"] += 1
             elif (current / d).is_symlink():
@@ -1046,6 +1081,13 @@ def find_refs(root: Path, terms: list[str]) -> dict:
             rel_path = rel_dir / filename
             if path.is_symlink() or not stat_mod.S_ISREG(path.lstat().st_mode):
                 unsearched["シンボリックリンク・通常ファイル以外"] += 1
+                if any(n in v for n in needles for v in _line_variants(str(rel_path))):
+                    hits.append({
+                        "path": str(rel_path),
+                        "filename_match": True,
+                        "lines": [],
+                        "content_unsearched": True,
+                    })
                 continue
             name_variants = _line_variants(str(rel_path))
             filename_match = any(n in v for n in needles for v in name_variants)

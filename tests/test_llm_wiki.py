@@ -197,6 +197,19 @@ class LintTest(unittest.TestCase):
         self.assertTrue(paths["raw/概念A資料.pdf"]["content_unsearched"])
         self.assertEqual(result["unsearched"].get(".pdf"), 1)
 
+
+    def test_refs_iso2022_utf16_no_bom_surrogate_and_dirname(self):
+        (self.base / "raw/iso.txt").write_bytes("概念Aの記録\n".encode("iso2022_jp"))
+        (self.base / "raw/utf16le.txt").write_bytes("S-001 record\n".encode("utf-16-le"))
+        write(self.base / "raw/name.json", '{"name": "\\ud842\\udfb7田"}\n')
+        (self.base / "raw/概念Aフォルダ").mkdir(parents=True)
+        result = llm_wiki.find_refs(self.base, ["概念A", "S-001", "𠮷田"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("raw/iso.txt", paths)
+        self.assertIn("raw/utf16le.txt", paths)
+        self.assertIn("raw/name.json", paths)
+        self.assertIn("raw/概念Aフォルダ/", paths)
+
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):
             llm_wiki.lint(self.base / "nope")
