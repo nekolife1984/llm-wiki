@@ -77,7 +77,8 @@
 - 取得日: 2026-12-22（サンプル）
 - ブランチ: main
 - 対象コミット: 0123456789abcdef0123456789abcdef01234567（サンプル）
-- 取り込み範囲: src/auth/ と docs/
+- 読取対象: コミット済み（未コミット変更なし）
+- 取り込み範囲: README.md、src/auth/ と docs/
 - 除外: 生成物・依存ライブラリ・ロックファイル・バイナリ・秘密情報を含むファイル
 - マニフェスト: [raw/manifests/S-007-auth-service-manifest.md](raw/manifests/S-007-auth-service-manifest.md)
-- 取り込み状態: 部分取り込み（src/auth/ と docs/ 取り込み済み、src/billing/ 未取り込み）
+- 取り込み状態: 部分取り込み（README.md、src/auth/ と docs/ 取り込み済み、src/billing/ 未取り込み）

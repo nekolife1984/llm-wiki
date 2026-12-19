@@ -18,7 +18,7 @@ wikilink 形式のサンプルである。
 | 台帳の分割 | [入口](sources.md) と [アーカイブ](sources-archive.md) — 旧版 S-001 を移し、セッショントークンの出典リンクを付け替えた例 |
 | 作業の経緯 | [ログ](wiki/log.md) — 改訂版で更新したページと、矛盾を併記した理由 |
 | lint | [報告例](lint-report.md) — index にのみ掲載された認証監査ログの孤立、未解決の矛盾、reference 先の不存在など |
-| query | [回答例](query-examples.md) — 根拠がある質問、両論がある質問、wiki に無い質問 |
+| query | [回答例](query-examples.md) — 根拠がある質問、両論がある質問、コード由来の質問、wiki に無い質問 |
 
 分割前後の台帳の書き方は [分割形式](../skills/llm-wiki/references/format.md#台帳の分割形式) を参照する。
 分割後も S-001 から S-007 までの全IDを検索して採番するため、次の新規IDは S-008 になる。

@@ -25,7 +25,7 @@ index にあるリフレッシュトークンのページを読み、別名の�
 
 `query セッショントークンの再発行はどこを見ればいいか？`
 
-> 再発行の入口は `src/auth/session.ts` の `refreshSession` です。保管側は `src/auth/token-store.ts` の `saveRefreshToken` を見てください。いずれも S-007 の対象コミット時点の記録です。（根拠: 認証サービスのアーキテクチャ / S-007「src/auth/session.ts の refreshSession」）
+> 再発行の入口は `src/auth/session.ts` の `refreshSession` です。保管側は `src/auth/token-store.ts` の `saveRefreshToken` を見てください。いずれも S-007 の対象コミット時点の記録です。（根拠: 認証サービスのアーキテクチャ / S-007「src/auth/session.ts の refreshSession」「src/auth/token-store.ts の saveRefreshToken」）
 
 index から認証サービスのアーキテクチャのページを読み、台帳で対象コミットと取り込み範囲を確認する。
 
