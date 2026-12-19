@@ -966,18 +966,6 @@ TEXT_EXTS = {
 }
 
 
-def _plausible_text(text):
-    if not text:
-        return False
-    bad = sum(
-        1 for ch in text
-        if (ord(ch) < 0x20 and ch not in "\n\r\t")
-        or 0xD800 <= ord(ch) <= 0xDFFF
-        or 0xE000 <= ord(ch) <= 0xF8FF
-    )
-    return bad / len(text) <= 0.05
-
-
 def _decode_candidates(raw):
     """厳密に復号できた候補をすべて返す。空なら文字コード不明として未検索に数える。
 
@@ -1004,9 +992,6 @@ def _decode_candidates(raw):
             text = raw.decode(encoding)
         except UnicodeDecodeError:
             continue
-        if encoding.startswith(("utf-16", "utf-32")) and encoding not in ("utf-16", "utf-32"):
-            if not _plausible_text(text):
-                continue
         if text not in texts:
             texts.append(text)
     return texts
@@ -1062,7 +1047,10 @@ def find_refs(root: Path, terms: list[str]) -> dict:
     hits = []
     skipped_secret = 0
     unsearched: Counter = Counter()
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(
+        root, onerror=lambda e: unsearched.__setitem__(
+            "読めないフォルダ", unsearched["読めないフォルダ"] + 1)
+    ):
         current = Path(dirpath)
         rel_dir = current.relative_to(root)
         keep = []

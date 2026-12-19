@@ -221,6 +221,13 @@ class LintTest(unittest.TestCase):
         self.assertIn("raw/utf16jp.txt", paths)
         self.assertIn("raw/full.json", paths)
 
+
+    def test_refs_ansi_utf16le(self):
+        (self.base / "raw/ansi.log").write_bytes(
+            ("\x1b[31m概念A error\x1b[0m\n" * 3).encode("utf-16-le"))
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        self.assertIn("raw/ansi.log", {h["path"] for h in result["hits"]})
+
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):
             llm_wiki.lint(self.base / "nope")
