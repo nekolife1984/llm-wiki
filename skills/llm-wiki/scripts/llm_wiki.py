@@ -223,7 +223,7 @@ def parse_manifest_rows(path: Path) -> list[dict[str, str]]:
         line = line.strip()
         if not line.startswith("|") or "---" in line:
             continue
-        cells = [c.strip() for c in line.strip("|").split("|")]
+        cells = [c.strip().replace("\\|", "|") for c in re.split(r"(?<!\\)\|", line.strip("|"))]
         if len(cells) < 3 or cells[0].startswith("ファイル"):
             continue
         rows.append(
@@ -254,19 +254,27 @@ CATEGORIES = [
 
 
 SECRET_NAME_RE = re.compile(
-    r"(^\.env(\..*)?$|^\.npmrc$|^\.pypirc$|^credentials|^secrets|\.pem$|\.key$|\.p12$|^id_|\.tfstate)",
+    r"(^\.env(\..*)?$|^\.envrc$|^\.netrc$|^\.git-credentials$|^\.npmrc$|^\.pypirc$"
+    r"|(^|[-_.])(secret|secrets|credentials?|tokens?)([-_.]|$)"
+    r"|\.pem$|\.key$|\.p12$|\.pfx$|\.jks$|\.keystore$|^id_|\.tfstate|\.tfvars(\.json)?$)",
     re.IGNORECASE,
 )
+SECRET_PATHS = {".docker/config.json", ".kube/config"}
+
+
 EXCLUDED_DIRS = {
     ".git", "node_modules", "vendor", ".venv", "dist", "build", "target",
-    "__pycache__", ".ssh", ".aws",
+    "__pycache__", ".ssh", ".aws", ".gnupg", "coverage", ".cache", ".terraform",
 }
-LOCK_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock"}
+LOCK_FILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "Cargo.lock", "poetry.lock", "uv.lock", "Gemfile.lock", "composer.lock", "bun.lockb", "go.sum", "Pipfile.lock"}
 
 
 def is_secret_path(rel_path: Path) -> bool:
+    if str(rel_path) in SECRET_PATHS:
+        return True
     return any(
-        part in (".ssh", ".aws") or SECRET_NAME_RE.search(part) for part in rel_path.parts
+        part in (".ssh", ".aws", ".gnupg") or SECRET_NAME_RE.search(part)
+        for part in rel_path.parts
     )
 
 
@@ -608,12 +616,12 @@ def print_lint(findings: dict[str, list[str]]) -> None:
 
 
 BINARY_EXTS = {
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz",
-    ".tar", ".xz", ".bz2", ".7z", ".exe", ".dll", ".so", ".dylib", ".bin",
-    ".mp3", ".mp4", ".mov", ".wav", ".woff", ".woff2", ".ttf", ".otf",
-    ".class", ".jar", ".pyc", ".o", ".a",
+    ".zip", ".gz", ".tar", ".xz", ".bz2", ".7z", ".exe", ".dll", ".so",
+    ".dylib", ".bin", ".mp3", ".mp4", ".mov", ".wav", ".woff", ".woff2",
+    ".ttf", ".otf", ".class", ".jar", ".pyc", ".o", ".a", ".sqlite", ".db",
+    ".gguf",
 }
-GENERATED_DIRS = {"dist", "build", "target", "__pycache__", ".next", "out"}
+GENERATED_DIRS = {"dist", "build", "target", "__pycache__", ".next", "out", "coverage", ".cache", ".terraform"}
 DEPENDENCY_DIRS = {"node_modules", "vendor", ".venv", "venv"}
 
 
@@ -633,7 +641,14 @@ def exclusion_category(rel_path: Path, extra_excludes: list[str]) -> str | None:
     if rel_path.suffix.lower() in BINARY_EXTS:
         return "バイナリ"
     for pattern in extra_excludes:
-        if fnmatch.fnmatch(str(rel_path), pattern) or fnmatch.fnmatch(rel_path.name, pattern):
+        pat = pattern.rstrip("/")
+        if (
+            fnmatch.fnmatch(str(rel_path), pat)
+            or fnmatch.fnmatch(str(rel_path), pat + "/*")
+            or fnmatch.fnmatch(rel_path.name, pat)
+            or pat in rel_path.parts
+            or str(rel_path).startswith(pat + "/")
+        ):
             return "追加の除外指定"
     return None
 
@@ -641,23 +656,52 @@ def exclusion_category(rel_path: Path, extra_excludes: list[str]) -> str | None:
 def scan_folder(
     base: Path, recursive: bool = True, extra_excludes: list[str] | None = None
 ) -> tuple[list[Path], Counter]:
-    """対象ファイルの相対パス一覧と、除外の分類別件数を返す。"""
+    """対象ファイルの相対パス一覧と、除外の分類別件数を返す。
+
+    除外フォルダへは降りない。秘密情報を含むファイルは開かず、
+    名前も返さず、分類と件数だけを数える。
+    """
+    import os
+    import stat as stat_mod
+
     extra_excludes = extra_excludes or []
     if not base.is_dir():
         raise ValueError(f"フォルダが存在しない: {base}")
     included: list[Path] = []
     excluded: Counter = Counter()
-    candidates = base.rglob("*") if recursive else base.glob("*")
-    for path in sorted(candidates):
-        if path.is_dir() or path.is_symlink():
-            continue
-        rel_path = path.relative_to(base)
-        category = exclusion_category(rel_path, extra_excludes)
-        if category:
-            excluded[category] += 1
-            continue
-        included.append(rel_path)
-    return included, excluded
+    for dirpath, dirnames, filenames in os.walk(base):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(base)
+        keep_dirs = []
+        for dirname in sorted(dirnames):
+            rel_path = rel_dir / dirname
+            if (current / dirname).is_symlink():
+                excluded["シンボリックリンク"] += 1
+                continue
+            category = exclusion_category(rel_path, extra_excludes)
+            if category:
+                excluded[category] += 1
+                continue
+            if recursive:
+                keep_dirs.append(dirname)
+        dirnames[:] = keep_dirs
+        for filename in sorted(filenames):
+            path = current / filename
+            rel_path = rel_dir / filename
+            if path.is_symlink():
+                excluded["シンボリックリンク"] += 1
+                continue
+            if not stat_mod.S_ISREG(path.lstat().st_mode):
+                excluded["通常ファイル以外"] += 1
+                continue
+            category = exclusion_category(rel_path, extra_excludes)
+            if category:
+                excluded[category] += 1
+                continue
+            included.append(rel_path)
+        if not recursive:
+            break
+    return sorted(included), excluded
 
 
 def file_info(base: Path, rel_path: Path) -> dict[str, str]:
@@ -678,7 +722,13 @@ def render_manifest(
     sid: str = "",
     title: str = "",
     state: str = "未処理",
+    recursive: bool = True,
+    extra_excludes: list[str] | None = None,
+    branch: str = "",
+    commit: str = "",
+    read_target: str = "",
 ) -> str:
+    base = base.resolve()
     today = date.today().isoformat()
     name = title or base.name
     lines = [f"# {name}のマニフェスト", ""]
@@ -688,8 +738,12 @@ def render_manifest(
         f"- 元の場所: {base}/",
         f"- 作成日: {today}",
         f"- 更新日: {today}",
-        "- 対象範囲: フォルダ全体（除外を除く）",
+        "- 対象範囲: " + ("フォルダ全体（除外を除く）" if recursive else "フォルダ直下のみ（除外を除く）"),
         "- 除外: " + ("、".join(f"{k} {v}件" for k, v in sorted(excluded.items())) or "なし"),
+        "- 追加の除外指定: " + ("、".join(extra_excludes or []) or "なし"),
+        *([f"- ブランチ: {branch}"] if branch else []),
+        *([f"- 対象コミット: {commit}"] if commit else []),
+        *([f"- 読取対象: {read_target}"] if read_target else []),
         "- ハッシュ方式: SHA-256",
         "",
         "| ファイル（資料ルートからの相対パス） | サイズ | ハッシュ | 更新日時 | 取り込み状態・範囲 |",
@@ -698,7 +752,7 @@ def render_manifest(
     for rel_path in included:
         info = file_info(base, rel_path)
         lines.append(
-            f"| {info['path']} | {info['size']} | {info['hash']} | {info['mtime']} | {state} |"
+            f"| {info['path'].replace(chr(124), chr(92)+chr(124))} | {info['size']} | {info['hash']} | {info['mtime']} | {state} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -708,6 +762,8 @@ def check_manifest(
     extra_excludes: list[str] | None = None,
 ) -> dict[str, list[str]]:
     rows = parse_manifest_rows(manifest_path)
+    secret_rows = [r for r in rows if is_secret_path(Path(r["path"]))]
+    rows = [r for r in rows if not is_secret_path(Path(r["path"]))]
     listed = {row["path"]: row for row in rows}
     included, _ = scan_folder(base, recursive, extra_excludes)
     actual = {str(p) for p in included}
@@ -716,6 +772,7 @@ def check_manifest(
         "削除": sorted(set(listed) - actual),
         "変更": [],
         "改名候補": [],
+        "秘密行（要約）": [f"{len(secret_rows)}件"] if secret_rows else [],
     }
     changed_hashes: dict[str, str] = {}
     for rel_path in sorted(actual & set(listed)):
@@ -764,6 +821,10 @@ def main(argv: list[str] | None = None) -> int:
     p_manifest.add_argument("--id", default="", help="台帳ID（生成時に記録）")
     p_manifest.add_argument("--title", default="", help="資料名（生成時に記録）")
     p_manifest.add_argument("--state", default="未処理", help="取り込み状態（生成時に記録）")
+    p_manifest.add_argument("--branch", default="", help="ブランチ（生成時に記録）")
+    p_manifest.add_argument("--commit", default="", help="対象コミット（生成時に記録）")
+    p_manifest.add_argument("--read-target", default="", help="読取対象（生成時に記録）")
+    p_manifest.add_argument("--force", action="store_true", help="既存マニフェストへの上書きを明示する")
     p_manifest.add_argument("--no-recursive", action="store_true", help="サブフォルダを含めない")
     p_manifest.add_argument("--exclude", action="append", default=[], help="追加の除外パターン（複数可）")
     p_manifest.add_argument("--json", action="store_true", help="JSONで出力する（照合時）")
@@ -810,6 +871,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "manifest":
         base = Path(args.path)
+        if args.write and args.check:
+            print("エラー: --write と --check は同時に指定できない", file=sys.stderr)
+            return 2
+        if args.json and not args.check:
+            print("エラー: --json は --check のときだけ使える", file=sys.stderr)
+            return 2
         try:
             if args.check:
                 result = check_manifest(
@@ -820,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"# マニフェスト照合: {args.check}")
                     print()
-                    for key in ("追加", "削除", "変更", "改名候補"):
+                    for key in ("追加", "削除", "変更", "改名候補", "秘密行（要約）"):
                         items = result[key]
                         print(f"- {key}: {len(items)}件" + ("" if not items else " — " + "、".join(items)))
                 return 0
@@ -828,9 +895,12 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, FileNotFoundError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             return 2
-        text = render_manifest(base, included, excluded, args.id, args.title, args.state)
+        text = render_manifest(base, included, excluded, args.id, args.title, args.state, not args.no_recursive, args.exclude, args.branch, args.commit, args.read_target)
         if args.write:
             out = Path(args.write)
+            if out.exists() and not args.force:
+                print(f"エラー: 既存ファイルがあるため上書きしない: {out}（上書きは --force）", file=sys.stderr)
+                return 2
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(text, encoding="utf-8")
             print(f"マニフェストを書きました: {out}（{len(included)}件）")

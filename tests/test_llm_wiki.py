@@ -180,7 +180,7 @@ class ScanManifestTest(unittest.TestCase):
     def test_scan_excludes_secret_and_generated(self):
         included, excluded = llm_wiki.scan_folder(self.repo)
         names = [str(p) for p in included]
-        self.assertEqual(names, ["README.md", "src/a.py"])
+        self.assertEqual(names, ["README.md", "image.png", "src/a.py"])
         self.assertEqual(excluded["秘密情報を含むファイル"], 1)
         self.assertEqual(excluded["依存ライブラリ"], 1)
         self.assertEqual(excluded["ロックファイル"], 1)
@@ -194,7 +194,7 @@ class ScanManifestTest(unittest.TestCase):
         manifest = Path(self.tmp.name) / "manifest.md"
         manifest.write_text(text, encoding="utf-8")
         result = llm_wiki.check_manifest(self.repo, manifest)
-        self.assertEqual(result, {"追加": [], "削除": [], "変更": [], "改名候補": []})
+        self.assertEqual(result, {"追加": [], "削除": [], "変更": [], "改名候補": [], "秘密行（要約）": []})
         write(self.repo / "src/a.py", "x = 2\n")
         write(self.repo / "src/b.py", "y = 1\n")
         (self.repo / "README.md").rename(self.repo / "README2.md")
@@ -208,6 +208,31 @@ class ScanManifestTest(unittest.TestCase):
         included, excluded = llm_wiki.scan_folder(ROOT / "examples/raw/S-006-auth-docs")
         self.assertEqual([str(p) for p in included], ["docs/auth.md", "docs/session.md"])
         self.assertEqual(dict(excluded), {})
+
+    def test_secret_names_and_folder_exclude(self):
+        for name in (".envrc", ".netrc", ".git-credentials", "cert.pfx", "my-secret.txt", "token.txt"):
+            write(self.repo / name, "x\n")
+        write(self.repo / ".docker/config.json", "{}\n")
+        write(self.repo / "docs/drafts/note.md", "draft\n")
+        write(self.repo / "docs/keep.md", "keep\n")
+        included, excluded = llm_wiki.scan_folder(self.repo, True, ["docs/drafts/"])
+        names = [str(p) for p in included]
+        for name in (".envrc", ".netrc", ".git-credentials", "cert.pfx", "my-secret.txt", "token.txt", ".docker/config.json", "docs/drafts/note.md"):
+            self.assertNotIn(name, names)
+        self.assertIn("docs/keep.md", names)
+        self.assertGreaterEqual(excluded["秘密情報を含むファイル"], 7)
+
+    def test_manifest_header_records_scope(self):
+        included, excluded = llm_wiki.scan_folder(self.repo, False, ["src"])
+        text = llm_wiki.render_manifest(
+            self.repo, included, excluded, "S-001", "", "未処理",
+            recursive=False, extra_excludes=["src"],
+            branch="main", commit="abc1234", read_target="コミット済み",
+        )
+        self.assertIn("フォルダ直下のみ", text)
+        self.assertIn("追加の除外指定: src", text)
+        self.assertIn("ブランチ: main", text)
+        self.assertIn(str(self.repo.resolve()), text)
 
 
 if __name__ == "__main__":
