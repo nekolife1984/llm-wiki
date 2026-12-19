@@ -8,15 +8,17 @@ Python 標準ライブラリのみで動く。既定は読み取り専用で報�
 from __future__ import annotations
 
 import argparse
+import codecs
 import fnmatch
 import hashlib
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
 FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
@@ -253,6 +255,7 @@ CATEGORIES = [
     "警告（マニフェストのリンク切れ・ファイルの追加や削除）",
     "警告（台帳の分割目安超過）",
     "警告（コード由来ページの鮮度・消えたファイルに由来する記述）",
+    "警告（完全削除済みIDへの参照）",
     "未確認",
 ]
 
@@ -399,6 +402,10 @@ def lint(root: Path) -> dict[str, list[str]]:
                 findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
                     f"{src_rel} {sid} が台帳に無い"
                 )
+            elif any(bool(re.match(r"完全削除済み([（\s]|$)", r.field("取り込み状態"))) for r in recs):
+                findings["警告（完全削除済みIDへの参照）"].append(
+                    f"{src_rel} {sid} は完全削除済みのため出典参照を外す"
+                )
             elif all(r.ledger.resolve() != resolved for r in recs):
                 actual = ", ".join(rel(r.ledger) for r in recs)
                 findings["出典台帳のID不存在・重複・出典リンクの所在不一致"].append(
@@ -470,6 +477,23 @@ def lint(root: Path) -> dict[str, list[str]]:
                         f"{rel(p)} フロントマターの {m.group(1)} が台帳に無い"
                     )
 
+    # 完全削除済みIDへのフロントマター参照
+    purged_ids = {
+        r.sid for r in records if bool(re.match(r"完全削除済み([（\s]|$)", r.field("取り込み状態")))
+    }
+    if purged_ids:
+        for p in pages:
+            text = texts[p]
+            if not text.startswith("---"):
+                continue
+            end = text.find("\n---", 3)
+            if end < 0:
+                continue
+            for sid in sorted(set(re.findall(r"S-\d+", text[3:end])) & purged_ids):
+                findings["警告（完全削除済みIDへの参照）"].append(
+                    f"{rel(p)} フロントマターの {sid} は完全削除済みのため出典参照を外す"
+                )
+
     # 台帳の大きさ
     limit_count, limit_lines = 200, 2000
     schema = root / "SCHEMA.md"
@@ -488,6 +512,8 @@ def lint(root: Path) -> dict[str, list[str]]:
 
     # reference・ハッシュ・マニフェスト
     for r in records:
+        if re.match(r"(取り下げ|完全削除済み)([（\s]|$)", r.field("取り込み状態")):
+            continue
         method = r.field("方式")
         origin = r.field("元の場所")
         storage = md_link_dest(r.field("保管先")) if r.field("保管先") else ""
@@ -839,6 +865,7 @@ def schema_template(link_style: str, theme: str) -> str:
 - 出典は既定では各ページ末尾に台帳IDへのリンクと根拠箇所（節・ページ番号など）を残す。フロントマターは任意とし、フロントマターだけに台帳IDと根拠箇所を残してもよい
 - フォルダ指定の取り込みでは資料を移動せず、マニフェストで変更と未取り込み範囲を照合する。部分取り込みは同じ版のIDで指定範囲の未取り込み部分（指定がなければ残り全て）を取り込む。inbox は設けない
 - ソースコードはコードの地図と意図を残す形で取り込み、コードの転載や関数仕様の写しはしない。秘密情報を含むファイルは読まず記録しない。台帳にはブランチ・対象コミット・取り込み範囲を記録する
+- 削除は種類で分ける。ページ削除は参照を直して記録し、資料の取り下げは台帳記録を残して状態を変え、台帳IDは再利用しない。個人情報・秘密情報の完全削除では内容を記録に残さない
 """
 
 
@@ -930,6 +957,177 @@ def search_ledger(root: Path, query: str) -> list[dict]:
     return hits
 
 
+TEXT_EXTS = {
+    ".md", ".markdown", ".mdx", ".txt", ".json", ".ipynb", ".yaml", ".yml",
+    ".toml", ".ini", ".conf", ".csv", ".tsv", ".html", ".htm", ".xml", ".svg",
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".rb", ".go", ".rs", ".java", ".c",
+    ".h", ".cpp", ".cs", ".php", ".sh", ".sql", ".log", ".eml", ".vcf", ".ics",
+    ".rst", ".tex", "",
+}
+
+
+def _decode_candidates(raw):
+    """厳密に復号できた候補をすべて返す。空なら文字コード不明として未検索に数える。
+
+    早期リターンしない。NUL入りUTF-8やBOMなしUTF-16のように、
+    別の文字コードとして偶然復号できてしまうファイルでも、
+    本来の候補を検索対象から外さないため。
+    """
+    if raw.startswith(codecs.BOM_UTF32_LE) or raw.startswith(codecs.BOM_UTF32_BE):
+        encodings = ("utf-32",)
+    elif raw.startswith(codecs.BOM_UTF16_LE) or raw.startswith(codecs.BOM_UTF16_BE):
+        encodings = ("utf-16",)
+    elif raw.startswith(codecs.BOM_UTF8):
+        encodings = ("utf-8-sig",)
+    else:
+        encodings = (
+            "utf-8", "cp932", "euc_jp", "iso2022_jp",
+            "utf-32-le", "utf-32-be", "utf-16-le", "utf-16-be",
+        )
+    texts = []
+    for encoding in encodings:
+        if encoding == "iso2022_jp" and b"\x1b" not in raw:
+            continue
+        try:
+            text = raw.decode(encoding)
+        except UnicodeDecodeError:
+            # 不正バイト混入・末尾切断でも、読める部分は検索対象にする。
+            # 厳密復号の失敗を理由に候補から外すと黙って見落とすため。
+            text = raw.decode(encoding, errors="replace")
+        if text not in texts:
+            texts.append(text)
+    return texts
+
+def _line_variants(line: str) -> list[str]:
+    variants = [
+        unicodedata.normalize("NFC", line),
+        unicodedata.normalize("NFKC", line),
+    ]
+    decoded = unquote(line)
+    if decoded != line:
+        variants.append(unicodedata.normalize("NFC", decoded))
+        variants.append(unicodedata.normalize("NFKC", decoded))
+    if "\\u" in line:
+        def _pair(m):
+            hi, lo = int(m.group(1), 16), int(m.group(2), 16)
+            return chr(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+        text = re.sub(
+            r"\\u([dD][89aAbB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})",
+            _pair,
+            line,
+        )
+        text = re.sub(
+            r"\\u([0-9a-fA-F]{4})",
+            lambda m: chr(int(m.group(1), 16)),
+            text,
+        )
+        variants.append(unicodedata.normalize("NFC", text))
+        variants.append(unicodedata.normalize("NFKC", text))
+    return [v.casefold() for v in variants]
+
+
+def find_refs(root: Path, terms: list[str]) -> dict:
+    """検索語への参照を洗い出す（読み取り専用）。
+
+    一致した行の本文は返さない（パスと行番号だけ）。
+    秘密情報を含む名前のファイルは中身を開かず、件数だけを数える。
+    ファイル名自体が検索語に一致する場合はパスを報告し、中身未確認も併記する。
+    パーセントエンコード（大小混在・NFD含む）とJSONのunicodeエスケープも探す。
+    中身を検索していないファイルは拡張子別に数え、黙って落とさない。
+    """
+    if not root.is_dir():
+        raise ValueError(f"ナレッジフォルダが見つからない: {root}")
+    needles = [
+        unicodedata.normalize("NFKC", t.strip()).casefold()
+        for t in terms if t.strip()
+    ]
+    if not needles:
+        raise ValueError("検索語が空")
+    import os
+    import stat as stat_mod
+
+    hits = []
+    skipped_secret = 0
+    unsearched: Counter = Counter()
+    for dirpath, dirnames, filenames in os.walk(
+        root, onerror=lambda e: unsearched.__setitem__(
+            "読めないフォルダ", unsearched["読めないフォルダ"] + 1)
+    ):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(root)
+        keep = []
+        for d in sorted(dirnames):
+            rel_d = rel_dir / d
+            if any(n in v for n in needles for v in _line_variants(str(rel_d))):
+                hits.append({
+                    "path": str(rel_d) + "/",
+                    "filename_match": True,
+                    "lines": [],
+                    "content_unsearched": True,
+                })
+            if d in (".git", ".hg", ".svn", "__pycache__"):
+                unsearched[f"{d}/（内部フォルダ）"] += 1
+            elif (current / d).is_symlink():
+                unsearched["シンボリックリンク（フォルダ）"] += 1
+            else:
+                keep.append(d)
+        dirnames[:] = keep
+        for filename in sorted(filenames):
+            path = current / filename
+            rel_path = rel_dir / filename
+            if path.is_symlink() or not stat_mod.S_ISREG(path.lstat().st_mode):
+                unsearched["シンボリックリンク・通常ファイル以外"] += 1
+                if any(n in v for n in needles for v in _line_variants(str(rel_path))):
+                    hits.append({
+                        "path": str(rel_path),
+                        "filename_match": True,
+                        "lines": [],
+                        "content_unsearched": True,
+                    })
+                continue
+            name_variants = _line_variants(str(rel_path))
+            filename_match = any(n in v for n in needles for v in name_variants)
+            lines: list[int] = []
+            content_unsearched = False
+            if is_secret_path(rel_path):
+                skipped_secret += 1
+                content_unsearched = True
+            elif path.suffix.lower() in TEXT_EXTS:
+                try:
+                    raw = path.read_bytes()
+                except OSError:
+                    unsearched["読めないファイル"] += 1
+                    content_unsearched = True
+                    raw = None
+                if raw is not None:
+                    texts = _decode_candidates(raw)
+                    if not texts:
+                        unsearched["文字コード不明"] += 1
+                        content_unsearched = True
+                    matched: set[int] = set()
+                    for text in texts:
+                        for lineno, line in enumerate(text.splitlines(), 1):
+                            if any(
+                                n in v for n in needles for v in _line_variants(line)
+                            ):
+                                matched.add(lineno)
+                    lines = sorted(matched)
+            else:
+                unsearched[path.suffix.lower() or "(拡張子なし)"] += 1
+                content_unsearched = True
+            if filename_match or lines:
+                hits.append({
+                    "path": str(rel_path),
+                    "filename_match": filename_match,
+                    "lines": lines,
+                    "content_unsearched": content_unsearched,
+                })
+    return {
+        "hits": hits,
+        "skipped_secret_files": skipped_secret,
+        "unsearched": dict(sorted(unsearched.items())),
+    }
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llm_wiki.py", description="llm-wiki 同梱CLI")
@@ -976,6 +1174,11 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("root", help="ナレッジフォルダ")
     p_search.add_argument("query", help="ID・タイトル・元の場所の検索語")
     p_search.add_argument("--json", action="store_true", help="JSONで出力する")
+
+    p_refs = sub.add_parser("refs", help="検索語への参照を洗い出す（読み取り専用、行の本文は出さない）")
+    p_refs.add_argument("root", help="ナレッジフォルダ")
+    p_refs.add_argument("terms", nargs="+", help="ページ名・台帳ID・資料名などの検索語（複数可）")
+    p_refs.add_argument("--json", action="store_true", help="JSONで出力する")
 
     args = parser.parse_args(argv)
     if args.command == "lint":
@@ -1090,6 +1293,34 @@ def main(argv: list[str] | None = None) -> int:
             for hit in hits:
                 print(f"<!-- {hit['ledger']} -->")
                 print(hit["text"])
+        return 0
+    if args.command == "refs":
+        try:
+            result = find_refs(Path(args.root), args.terms)
+        except ValueError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print("# 参照の洗い出し")
+            print()
+            if not result["hits"]:
+                print("- 該当なし")
+            for hit in result["hits"]:
+                parts = []
+                if hit["filename_match"]:
+                    parts.append("ファイル名が一致")
+                if hit["lines"]:
+                    parts.append("行: " + "、".join(str(n) for n in hit["lines"]))
+                if hit.get("content_unsearched"):
+                    parts.append("中身未確認")
+                print(f"- {hit['path']}（{' / '.join(parts)}）")
+            if result["skipped_secret_files"]:
+                print(f"- 中身を開かなかった秘密情報ファイル: {result['skipped_secret_files']}件（件数のみ）")
+            if result["unsearched"]:
+                detail = "、".join(f"{k} {v}件" for k, v in result["unsearched"].items())
+                print(f"- 中身を検索していないファイル: {detail}（該当なしでも未検索分は別途確認）")
         return 0
     return 2
 

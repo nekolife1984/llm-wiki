@@ -123,6 +123,122 @@ class LintTest(unittest.TestCase):
             findings["出典台帳のID不存在・重複・出典リンクの所在不一致"], []
         )
 
+
+    def test_refs_finds_references_without_line_text(self):
+        result = llm_wiki.find_refs(self.base, ["概念A", "S-001"])
+        paths = {h["path"]: h for h in result["hits"]}
+        self.assertIn("wiki/index.md", paths)
+        self.assertIn("wiki/overview.md", paths)
+        self.assertIn("sources.md", paths)
+        self.assertTrue(paths["wiki/concepts/概念A.md"]["filename_match"])
+        self.assertTrue(paths["raw/S-001-a.md"]["filename_match"])
+        # 行の本文は返さない
+        for hit in result["hits"]:
+            self.assertEqual(set(hit), {"path", "filename_match", "lines", "content_unsearched"})
+        self.assertEqual(result["skipped_secret_files"], 0)
+
+    def test_refs_skips_secret_content_and_finds_encoded(self):
+        write(self.base / ".env", "概念A=秘密の値\n")
+        write(
+            self.base / "wiki/concepts/概念B.md",
+            "# 概念B\n\n[概念A](%E6%A6%82%E5%BF%B5A.md) へのリンク。\n",
+        )
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertNotIn(".env", paths)
+        self.assertEqual(result["skipped_secret_files"], 1)
+        self.assertIn("wiki/concepts/概念B.md", paths)
+        with self.assertRaises(ValueError):
+            llm_wiki.find_refs(self.base, ["  "])
+
+
+    def test_refs_reports_unsearched_and_lowercase_encoding(self):
+        write(self.base / "wiki/concepts/概念B.md", "# 概念B\n\n[概念A](%e6%a6%82%e5%bf%b5a.md)\n")
+        write(self.base / "raw/資料.pdf", "概念A\n")
+        write(self.base / "raw/図.svg", "<svg>概念A</svg>\n")
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("wiki/concepts/概念B.md", paths)
+        self.assertIn("raw/図.svg", paths)
+        self.assertNotIn("raw/資料.pdf", paths)
+        self.assertEqual(result["unsearched"].get(".pdf"), 1)
+
+    def test_lint_withdrawn_and_tombstone(self):
+        write(
+            self.base / "sources.md",
+            "# 出典台帳\n\n## S-001\n\n- タイトル: 資料\n- 方式: copy\n"
+            "- 元の場所: /sample/a.md\n- 保管先: なし\n- ハッシュ: " + "a" * 64 + "\n"
+            "- 取り込み状態: 取り下げ（2026-12-19、理由）\n\n"
+            "## S-002\n\n- 取り込み状態: 完全削除済み（2026-12-19）\n",
+        )
+        write(
+            self.base / "wiki/concepts/概念A.md",
+            "# 概念A\n\n## 出典\n\n- [S-002](../../sources.md#s-002) — 節\n",
+        )
+        findings = llm_wiki.lint(self.base)
+        self.assertEqual(findings["リンク切れ"], [])
+        self.assertEqual(findings["警告（ハッシュ不一致）"], [])
+        self.assertTrue(any("S-002" in x for x in findings["警告（完全削除済みIDへの参照）"]))
+
+
+    def test_refs_encodings_and_unsearched_filename_match(self):
+        (self.base / "raw/utf16.txt").write_bytes("概念Aの記録\n".encode("utf-16"))
+        (self.base / "raw/euc.txt").write_bytes("概念Aの記録\n".encode("euc_jp"))
+        write(self.base / "wiki/concepts/概念B.md", "# 概念B\n\n[概念A](%E6%a6%82%E5%bf%b5A.md) と [S-001](../../sources.md#s-001)。\n")
+        write(self.base / "raw/概念A資料.pdf", "概念A\n")
+        write(self.base / "raw/data.json", '{"name": "\\u6982\\u5ff5A"}\n')
+        result = llm_wiki.find_refs(self.base, ["概念A", "S-001"])
+        paths = {h["path"]: h for h in result["hits"]}
+        self.assertIn("raw/utf16.txt", paths)
+        self.assertIn("raw/euc.txt", paths)
+        self.assertIn("wiki/concepts/概念B.md", paths)
+        self.assertIn("raw/data.json", paths)
+        self.assertTrue(paths["raw/概念A資料.pdf"]["filename_match"])
+        self.assertTrue(paths["raw/概念A資料.pdf"]["content_unsearched"])
+        self.assertEqual(result["unsearched"].get(".pdf"), 1)
+
+
+    def test_refs_iso2022_utf16_no_bom_surrogate_and_dirname(self):
+        (self.base / "raw/iso.txt").write_bytes("概念Aの記録\n".encode("iso2022_jp"))
+        (self.base / "raw/utf16le.txt").write_bytes("S-001 record\n".encode("utf-16-le"))
+        write(self.base / "raw/name.json", '{"name": "\\ud842\\udfb7田"}\n')
+        (self.base / "raw/概念Aフォルダ").mkdir(parents=True)
+        result = llm_wiki.find_refs(self.base, ["概念A", "S-001", "𠮷田"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("raw/iso.txt", paths)
+        self.assertIn("raw/utf16le.txt", paths)
+        self.assertIn("raw/name.json", paths)
+        self.assertIn("raw/概念Aフォルダ/", paths)
+
+
+    def test_refs_nul_utf8_and_utf16le_japanese_no_nul(self):
+        (self.base / "raw/nul.txt").write_bytes("概念Aの記録".encode() + b"\x00\n")
+        (self.base / "raw/utf16jp.txt").write_bytes("概念概念".encode("utf-16-le"))
+        write(self.base / "raw/full.json", '{"id": "\\uff33-001"}\n')
+        result = llm_wiki.find_refs(self.base, ["概念A", "概念", "S-001"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("raw/nul.txt", paths)
+        self.assertIn("raw/utf16jp.txt", paths)
+        self.assertIn("raw/full.json", paths)
+
+
+    def test_refs_ansi_utf16le(self):
+        (self.base / "raw/ansi.log").write_bytes(
+            ("\x1b[31m概念A error\x1b[0m\n" * 3).encode("utf-16-le"))
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        self.assertIn("raw/ansi.log", {h["path"] for h in result["hits"]})
+
+
+    def test_refs_broken_bytes(self):
+        (self.base / "raw/broken.log").write_bytes(
+            b"start \xff\xfe binary junk\n" + "概念A record\n".encode())
+        (self.base / "raw/truncated.txt").write_bytes(
+            "概念Aの記録".encode()[:-1])
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("raw/broken.log", paths)
+        self.assertIn("raw/truncated.txt", paths)
+
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):
             llm_wiki.lint(self.base / "nope")
