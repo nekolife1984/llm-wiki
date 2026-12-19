@@ -8,11 +8,13 @@ Python 標準ライブラリのみで動く。既定は読み取り専用で報�
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -604,6 +606,140 @@ def print_lint(findings: dict[str, list[str]]) -> None:
             print(f"| {cat} | {joined} |")
 
 
+
+BINARY_EXTS = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".gz",
+    ".tar", ".xz", ".bz2", ".7z", ".exe", ".dll", ".so", ".dylib", ".bin",
+    ".mp3", ".mp4", ".mov", ".wav", ".woff", ".woff2", ".ttf", ".otf",
+    ".class", ".jar", ".pyc", ".o", ".a",
+}
+GENERATED_DIRS = {"dist", "build", "target", "__pycache__", ".next", "out"}
+DEPENDENCY_DIRS = {"node_modules", "vendor", ".venv", "venv"}
+
+
+def exclusion_category(rel_path: Path, extra_excludes: list[str]) -> str | None:
+    """除外理由の分類を返す。秘密ファイルは中身を開かず名前だけで判定する。"""
+    parts = rel_path.parts
+    if is_secret_path(rel_path):
+        return "秘密情報を含むファイル"
+    if any(part in (".git", ".hg", ".svn") for part in parts):
+        return "バージョン管理の内部"
+    if any(part in DEPENDENCY_DIRS for part in parts):
+        return "依存ライブラリ"
+    if any(part in GENERATED_DIRS for part in parts):
+        return "生成物・ビルド成果物"
+    if rel_path.name in LOCK_FILES:
+        return "ロックファイル"
+    if rel_path.suffix.lower() in BINARY_EXTS:
+        return "バイナリ"
+    for pattern in extra_excludes:
+        if fnmatch.fnmatch(str(rel_path), pattern) or fnmatch.fnmatch(rel_path.name, pattern):
+            return "追加の除外指定"
+    return None
+
+
+def scan_folder(
+    base: Path, recursive: bool = True, extra_excludes: list[str] | None = None
+) -> tuple[list[Path], Counter]:
+    """対象ファイルの相対パス一覧と、除外の分類別件数を返す。"""
+    extra_excludes = extra_excludes or []
+    if not base.is_dir():
+        raise ValueError(f"フォルダが存在しない: {base}")
+    included: list[Path] = []
+    excluded: Counter = Counter()
+    candidates = base.rglob("*") if recursive else base.glob("*")
+    for path in sorted(candidates):
+        if path.is_dir() or path.is_symlink():
+            continue
+        rel_path = path.relative_to(base)
+        category = exclusion_category(rel_path, extra_excludes)
+        if category:
+            excluded[category] += 1
+            continue
+        included.append(rel_path)
+    return included, excluded
+
+
+def file_info(base: Path, rel_path: Path) -> dict[str, str]:
+    path = base / rel_path
+    stat = path.stat()
+    return {
+        "path": str(rel_path),
+        "size": f"{stat.st_size} bytes",
+        "hash": sha256_of(path),
+        "mtime": datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def render_manifest(
+    base: Path,
+    included: list[Path],
+    excluded: Counter,
+    sid: str = "",
+    title: str = "",
+    state: str = "未処理",
+) -> str:
+    today = date.today().isoformat()
+    name = title or base.name
+    lines = [f"# {name}のマニフェスト", ""]
+    if sid:
+        lines.append(f"- 台帳ID: {sid}")
+    lines += [
+        f"- 元の場所: {base}/",
+        f"- 作成日: {today}",
+        f"- 更新日: {today}",
+        "- 対象範囲: フォルダ全体（除外を除く）",
+        "- 除外: " + ("、".join(f"{k} {v}件" for k, v in sorted(excluded.items())) or "なし"),
+        "- ハッシュ方式: SHA-256",
+        "",
+        "| ファイル（資料ルートからの相対パス） | サイズ | ハッシュ | 更新日時 | 取り込み状態・範囲 |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for rel_path in included:
+        info = file_info(base, rel_path)
+        lines.append(
+            f"| {info['path']} | {info['size']} | {info['hash']} | {info['mtime']} | {state} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def check_manifest(
+    base: Path, manifest_path: Path, recursive: bool = True,
+    extra_excludes: list[str] | None = None,
+) -> dict[str, list[str]]:
+    rows = parse_manifest_rows(manifest_path)
+    listed = {row["path"]: row for row in rows}
+    included, _ = scan_folder(base, recursive, extra_excludes)
+    actual = {str(p) for p in included}
+    result: dict[str, list[str]] = {
+        "追加": sorted(actual - set(listed)),
+        "削除": sorted(set(listed) - actual),
+        "変更": [],
+        "改名候補": [],
+    }
+    changed_hashes: dict[str, str] = {}
+    for rel_path in sorted(actual & set(listed)):
+        info = file_info(base, Path(rel_path))
+        row = listed[rel_path]
+        row_hash = HASH_RE.search(row["hash"] or "")
+        if row_hash and info["hash"].lower() != row_hash.group(1).lower():
+            result["変更"].append(rel_path)
+            changed_hashes[rel_path] = info["hash"]
+        elif not row_hash and row["size"] not in ("", "不明") and row["size"] != info["size"]:
+            result["変更"].append(rel_path)
+    # 改名候補: 削除された行のハッシュと追加ファイルのハッシュが一致
+    deleted_hashes = {}
+    for rel_path in result["削除"]:
+        hm = HASH_RE.search(listed[rel_path]["hash"] or "")
+        if hm:
+            deleted_hashes[hm.group(1).lower()] = rel_path
+    for rel_path in result["追加"]:
+        info = file_info(base, Path(rel_path))
+        if info["hash"].lower() in deleted_hashes:
+            result["改名候補"].append(f"{deleted_hashes[info['hash'].lower()]} → {rel_path}")
+    return result
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llm_wiki.py", description="llm-wiki 同梱CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -614,6 +750,23 @@ def main(argv: list[str] | None = None) -> int:
     p_lint.add_argument(
         "--strict", action="store_true", help="指摘があれば終了コード1にする（既定は常に0）"
     )
+
+    p_scan = sub.add_parser("scan", help="フォルダの一覧・件数・内訳と除外要約を表示する（読み取り専用）")
+    p_scan.add_argument("path", help="資料フォルダ")
+    p_scan.add_argument("--no-recursive", action="store_true", help="サブフォルダを含めない")
+    p_scan.add_argument("--exclude", action="append", default=[], help="追加の除外パターン（複数可）")
+    p_scan.add_argument("--json", action="store_true", help="JSONで出力する")
+
+    p_manifest = sub.add_parser("manifest", help="マニフェストの生成・照合を行う")
+    p_manifest.add_argument("path", help="資料フォルダ")
+    p_manifest.add_argument("--write", metavar="FILE", help="マニフェストをこのファイルへ書く（明示したときだけ書き込む）")
+    p_manifest.add_argument("--check", metavar="FILE", help="既存マニフェストと照合して差分を報告する")
+    p_manifest.add_argument("--id", default="", help="台帳ID（生成時に記録）")
+    p_manifest.add_argument("--title", default="", help="資料名（生成時に記録）")
+    p_manifest.add_argument("--state", default="未処理", help="取り込み状態（生成時に記録）")
+    p_manifest.add_argument("--no-recursive", action="store_true", help="サブフォルダを含めない")
+    p_manifest.add_argument("--exclude", action="append", default=[], help="追加の除外パターン（複数可）")
+    p_manifest.add_argument("--json", action="store_true", help="JSONで出力する（照合時）")
 
     args = parser.parse_args(argv)
     if args.command == "lint":
@@ -628,6 +781,61 @@ def main(argv: list[str] | None = None) -> int:
             print_lint(findings)
         if args.strict and any(findings[c] for c in CATEGORIES if c != "未確認"):
             return 1
+        return 0
+    if args.command == "scan":
+        try:
+            included, excluded = scan_folder(
+                Path(args.path), not args.no_recursive, args.exclude
+            )
+        except ValueError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        breakdown = Counter(p.suffix.lower() or "(拡張子なし)" for p in included)
+        if args.json:
+            print(json.dumps({
+                "count": len(included),
+                "files": [str(p) for p in included],
+                "breakdown": dict(sorted(breakdown.items())),
+                "excluded": dict(sorted(excluded.items())),
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(f"# 走査結果: {args.path}")
+            print()
+            print(f"- 対象ファイル: {len(included)}件")
+            print("- 内訳: " + ("、".join(f"{k} {v}件" for k, v in sorted(breakdown.items())) or "なし"))
+            print("- 除外: " + ("、".join(f"{k} {v}件" for k, v in sorted(excluded.items())) or "なし"))
+            print()
+            for p in included:
+                print(f"- {p}")
+        return 0
+    if args.command == "manifest":
+        base = Path(args.path)
+        try:
+            if args.check:
+                result = check_manifest(
+                    base, Path(args.check), not args.no_recursive, args.exclude
+                )
+                if args.json:
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                else:
+                    print(f"# マニフェスト照合: {args.check}")
+                    print()
+                    for key in ("追加", "削除", "変更", "改名候補"):
+                        items = result[key]
+                        print(f"- {key}: {len(items)}件" + ("" if not items else " — " + "、".join(items)))
+                return 0
+            included, excluded = scan_folder(base, not args.no_recursive, args.exclude)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+        text = render_manifest(base, included, excluded, args.id, args.title, args.state)
+        if args.write:
+            out = Path(args.write)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8")
+            print(f"マニフェストを書きました: {out}（{len(included)}件）")
+        else:
+            print(text, end="")
         return 0
     return 2
 

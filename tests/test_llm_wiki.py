@@ -161,6 +161,54 @@ class LintTest(unittest.TestCase):
         self.assertEqual(findings["リンク切れ"], [])
         self.assertEqual(findings["未作成ページ候補・意図の要確認"], [])
 
+class ScanManifestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        write(self.repo / "src/a.py", "x = 1\n")
+        write(self.repo / "README.md", "# repo\n")
+        write(self.repo / ".env", "SECRET=should-not-appear\n")
+        write(self.repo / "node_modules/pkg/index.js", "x\n")
+        write(self.repo / "package-lock.json", "{}\n")
+        write(self.repo / "dist/bundle.js", "x\n")
+        (self.repo / "image.png").parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / "image.png").write_bytes(b"\x89PNG")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_scan_excludes_secret_and_generated(self):
+        included, excluded = llm_wiki.scan_folder(self.repo)
+        names = [str(p) for p in included]
+        self.assertEqual(names, ["README.md", "src/a.py"])
+        self.assertEqual(excluded["秘密情報を含むファイル"], 1)
+        self.assertEqual(excluded["依存ライブラリ"], 1)
+        self.assertEqual(excluded["ロックファイル"], 1)
+        self.assertNotIn(".env", str(names))
+
+    def test_manifest_generate_and_check_diff(self):
+        included, excluded = llm_wiki.scan_folder(self.repo)
+        text = llm_wiki.render_manifest(self.repo, included, excluded, "S-001", "repo")
+        self.assertNotIn(".env", text)
+        self.assertNotIn("should-not-appear", text)
+        manifest = Path(self.tmp.name) / "manifest.md"
+        manifest.write_text(text, encoding="utf-8")
+        result = llm_wiki.check_manifest(self.repo, manifest)
+        self.assertEqual(result, {"追加": [], "削除": [], "変更": [], "改名候補": []})
+        write(self.repo / "src/a.py", "x = 2\n")
+        write(self.repo / "src/b.py", "y = 1\n")
+        (self.repo / "README.md").rename(self.repo / "README2.md")
+        result = llm_wiki.check_manifest(self.repo, manifest)
+        self.assertEqual(result["変更"], ["src/a.py"])
+        self.assertIn("src/b.py", result["追加"])
+        self.assertIn("README.md", result["削除"])
+        self.assertTrue(any("README" in x for x in result["改名候補"]))
+
+    def test_scan_sample_folder(self):
+        included, excluded = llm_wiki.scan_folder(ROOT / "examples/raw/S-006-auth-docs")
+        self.assertEqual([str(p) for p in included], ["docs/auth.md", "docs/session.md"])
+        self.assertEqual(dict(excluded), {})
+
 
 if __name__ == "__main__":
     unittest.main()
