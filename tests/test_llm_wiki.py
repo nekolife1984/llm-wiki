@@ -228,6 +228,17 @@ class LintTest(unittest.TestCase):
         result = llm_wiki.find_refs(self.base, ["概念A"])
         self.assertIn("raw/ansi.log", {h["path"] for h in result["hits"]})
 
+
+    def test_refs_broken_bytes(self):
+        (self.base / "raw/broken.log").write_bytes(
+            b"start \xff\xfe binary junk\n" + "概念A record\n".encode())
+        (self.base / "raw/truncated.txt").write_bytes(
+            "概念Aの記録".encode()[:-1])
+        result = llm_wiki.find_refs(self.base, ["概念A"])
+        paths = {h["path"] for h in result["hits"]}
+        self.assertIn("raw/broken.log", paths)
+        self.assertIn("raw/truncated.txt", paths)
+
     def test_missing_root_raises(self):
         with self.assertRaises(ValueError):
             llm_wiki.lint(self.base / "nope")

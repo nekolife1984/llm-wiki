@@ -991,7 +991,9 @@ def _decode_candidates(raw):
         try:
             text = raw.decode(encoding)
         except UnicodeDecodeError:
-            continue
+            # 不正バイト混入・末尾切断でも、読める部分は検索対象にする。
+            # 厳密復号の失敗を理由に候補から外すと黙って見落とすため。
+            text = raw.decode(encoding, errors="replace")
         if text not in texts:
             texts.append(text)
     return texts
