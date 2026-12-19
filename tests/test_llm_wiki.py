@@ -102,6 +102,7 @@ class LintTest(unittest.TestCase):
             self.assertEqual(len(findings["警告（reference 先の不存在）"]), 2, name)
             self.assertEqual(findings["警告（ハッシュ不一致）"], [], name)
             self.assertTrue(any("鮮度" in x for x in findings["未確認"]), name)
+            self.assertEqual(findings["情報（タグ）"], [], name)
 
     def test_nested_list_embed_escape_and_shortcut_ref(self):
         write(
@@ -123,6 +124,60 @@ class LintTest(unittest.TestCase):
             findings["出典台帳のID不存在・重複・出典リンクの所在不一致"], []
         )
 
+
+    def test_lint_tag_info_unknown_and_single_use(self):
+        write(
+            self.base / "SCHEMA.md",
+            "# 作法\n\n- link_style: wikilink\n\n## タグ一覧\n\n- `認証` — 認証まわり\n- 運用\n",
+        )
+        write(
+            self.base / "wiki/concepts/概念A.md",
+            "---\ntags:\n  - 認証\n  - 運用\n  - 認証\n---\n\n# 概念A\n\n[[overview]] 参照。\n",
+        )
+        write(
+            self.base / "wiki/overview.md",
+            "---\ntags: [認証, 未登録]\n---\n\n# 概要\n\n[[概念A]] を参照。\n",
+        )
+        findings = llm_wiki.lint(self.base)
+        info = findings["情報（タグ）"]
+        self.assertTrue(any("「運用」" in x and "1ページだけ" in x for x in info))
+        self.assertTrue(any("「未登録」" in x and "タグ一覧に無い" in x for x in info))
+        self.assertTrue(any("「未登録」" in x and "1ページだけ" in x for x in info))
+        self.assertFalse(any("「認証」" in x for x in info))
+        # 情報は警告ではない（他の観点に混ざらない）
+        for cat, items in findings.items():
+            if cat not in ("情報（タグ）", "未確認"):
+                self.assertFalse(any("未登録" in x for x in items), cat)
+
+    def test_lint_tags_without_schema_list_only_single_use(self):
+        write(
+            self.base / "wiki/concepts/概念A.md",
+            "---\ntags: [自由タグ]\n---\n\n# 概念A\n\n[[overview]] 参照。\n",
+        )
+        findings = llm_wiki.lint(self.base)
+        info = findings["情報（タグ）"]
+        self.assertEqual(len(info), 1)
+        self.assertIn("1ページだけ", info[0])
+        self.assertNotIn("タグ一覧に無い", info[0])
+
+    def test_parse_tags_forms(self):
+        self.assertEqual(
+            llm_wiki.parse_frontmatter_tags("---\ntags:\n  - 認証\n  - '運用'\n---\n# x\n"),
+            ["認証", "運用"],
+        )
+        self.assertEqual(
+            llm_wiki.parse_frontmatter_tags('---\ntags: [認証, "運用"]\n---\n# x\n'),
+            ["認証", "運用"],
+        )
+        self.assertEqual(llm_wiki.parse_frontmatter_tags("# x\n"), [])
+        self.assertEqual(
+            llm_wiki.parse_schema_tags("## タグ一覧\n\n- （まだ無い）\n"),
+            set(),
+        )
+        self.assertEqual(
+            llm_wiki.parse_schema_tags("- タグ一覧: 認証、運用\n"),
+            {"認証", "運用"},
+        )
 
     def test_refs_finds_references_without_line_text(self):
         result = llm_wiki.find_refs(self.base, ["概念A", "S-001"])
@@ -377,6 +432,7 @@ class ScanManifestTest(unittest.TestCase):
         self.assertIn("SCHEMA.md", result["created"])
         self.assertIn("link_style: markdown", (root / "SCHEMA.md").read_text(encoding="utf-8"))
         self.assertIn("[overview](overview.md)", (root / "wiki/index.md").read_text(encoding="utf-8"))
+        self.assertIn("## タグ一覧", (root / "SCHEMA.md").read_text(encoding="utf-8"))
         for rel in ("raw/assets", "raw/extracts", "raw/manifests", "wiki/concepts", "wiki/entities", "wiki/syntheses"):
             self.assertTrue((root / rel).is_dir())
         # 既存ファイルは上書きしない
