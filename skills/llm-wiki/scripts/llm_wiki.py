@@ -11,6 +11,8 @@ import argparse
 import codecs
 import fnmatch
 import hashlib
+import http.client
+import stat
 import json
 import re
 import sys
@@ -19,6 +21,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
+from urllib import request, error
 
 LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
 FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
@@ -755,6 +758,131 @@ def lint(root: Path) -> dict[str, list[str]]:
     return findings
 
 
+def source_comparison(comparisons: dict[str, bool]) -> tuple[str, str]:
+    changed = [name for name, same in comparisons.items() if not same]
+    if changed:
+        return "変更あり", "不一致: " + "、".join(changed)
+    if comparisons:
+        return "変更なし", "一致: " + "、".join(comparisons)
+    return "調べられない", "基準なし"
+
+
+def source_baseline(value: str) -> str:
+    return "" if value in ("", "不明", "なし", "未確認") else value
+
+
+def check_local_source(path: Path, record: Record) -> tuple[str, str]:
+    try:
+        if is_secret_path(path) or is_secret_path(path.resolve()):
+            return "調べられない", "秘密情報ファイルのため開かない"
+        info = path.stat()
+        if stat.S_ISDIR(info.st_mode):
+            return "調べられない", "フォルダは存在する（マニフェスト照合を実施）"
+        if not stat.S_ISREG(info.st_mode):
+            return "調べられない", "通常ファイルではない"
+        comparisons = {}
+        digest = HASH_RE.search(record.field("ハッシュ"))
+        if digest:
+            comparisons["ハッシュ"] = sha256_of(path) == digest.group(1).lower()
+        size = re.fullmatch(r"([\d,]+)(?:\s*bytes)?", record.field("サイズ"))
+        if size:
+            comparisons["サイズ"] = info.st_size == int(size.group(1).replace(",", ""))
+        mtime = source_baseline(record.field("更新日時"))
+        if mtime:
+            expected = datetime.fromisoformat(mtime)
+            actual = datetime.fromtimestamp(info.st_mtime, expected.tzinfo)
+            if not expected.microsecond:
+                actual = actual.replace(microsecond=0)
+            comparisons["更新日時"] = actual == expected
+        return source_comparison(comparisons)
+    except FileNotFoundError:
+        return "消えた", "元の場所が存在しない"
+    except (OSError, ValueError, RuntimeError) as exc:
+        return "調べられない", f"読取失敗: {exc}"
+
+
+def check_url_source(url: str, record: Record, timeout: float) -> tuple[str, str]:
+    try:
+        with request.urlopen(url, timeout=timeout) as response:
+            current = {name: response.headers.get(name, "") for name in ("ETag", "Last-Modified")}
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: response.read(65536), b""):
+                digest.update(chunk)
+            current["SHA-256"] = digest.hexdigest()
+    except error.HTTPError as exc:
+        if exc.code in (404, 410):
+            return "消えた", f"HTTP {exc.code}"
+        return "調べられない", f"取得失敗: HTTP {exc.code}"
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return "調べられない", f"取得失敗: {exc}"
+    comparisons = {}
+    missing = []
+    for name in ("ETag", "Last-Modified"):
+        baseline = source_baseline(record.field(name))
+        if baseline:
+            if current[name]:
+                comparisons[name] = baseline == current[name]
+            else:
+                missing.append(name)
+    baseline_hash = HASH_RE.search(record.field("ハッシュ"))
+    if baseline_hash:
+        comparisons["SHA-256"] = baseline_hash.group(1).lower() == current["SHA-256"]
+    status, reason = source_comparison(comparisons)
+    if missing and status != "変更あり" and "SHA-256" not in comparisons:
+        status, reason = "調べられない", "取得できない比較項目: " + "、".join(missing)
+    return status, reason + " / 現在: " + "、".join(
+        f"{name}={value or 'なし'}" for name, value in current.items()
+    )
+
+
+def check_sources(root: Path, online: bool = False, timeout: float = 30) -> int:
+    root = root.resolve()
+    if not root.is_dir():
+        raise ValueError(f"ナレッジフォルダが存在しない: {root}")
+    pages = defaultdict(list)
+    for path in sorted((root / "wiki").rglob("*.md")):
+        if is_secret_path(path) or is_secret_path(path.resolve()) or not path.is_file():
+            continue
+        for sid in {sid.upper() for sid in re.findall(r"\bS-\d+\b", read_text(path), re.IGNORECASE)}:
+            pages[sid].append(str(path.relative_to(root)))
+    groups = {status: [] for status in ("変更なし", "変更あり", "消えた", "調べられない")}
+    excluded = 0
+    for ledger in ledger_files(root):
+        for record in parse_ledger(ledger):
+            if re.match(r"(取り下げ|完全削除済み)([（\s]|$)", record.field("取り込み状態")):
+                excluded += 1
+                continue
+            origin = md_link_dest(record.field("元の場所"))
+            if not source_baseline(origin):
+                status, reason = "調べられない", "元の場所が不明"
+            elif origin.lower().startswith(("http://", "https://")):
+                if online:
+                    status, reason = check_url_source(origin, record, timeout)
+                else:
+                    status, reason = "調べられない", "--online 未指定"
+            elif URL_RE.match(origin):
+                status, reason = "調べられない", "未対応のURL"
+            else:
+                status, reason = check_local_source(root / Path(origin).expanduser(), record)
+            storage = source_baseline(md_link_dest(record.field("保管先")))
+            if record.field("方式") == "copy" and storage:
+                target = (root / storage).resolve()
+                if target.is_relative_to(root):
+                    reason += " / 保管先: " + ("存在する" if target.exists() else "存在しない")
+            groups[status].append((record.sid, record.field("タイトル"), reason,
+                                   "、".join(pages[record.sid]) or "なし"))
+    print("# check-sources 取り込み元の点検")
+    for status, rows in groups.items():
+        print(f"\n## {status}")
+        print("| ID | タイトル | 理由 | 関係ページ |")
+        print("| --- | --- | --- | --- |")
+        for row in rows:
+            print("| " + " | ".join(value.replace("|", "\\|").replace("\n", " ") for value in row) + " |")
+    print("\n" + " / ".join(f"{status}: {len(rows)}件" for status, rows in groups.items())
+          + f" / 対象外: {excluded}件")
+    return int(bool(groups["変更あり"] or groups["消えた"]))
+
+
 def print_lint(findings: dict[str, list[str]]) -> None:
     print("# lint 機械点検の報告")
     print()
@@ -1257,6 +1385,11 @@ def main(argv: list[str] | None = None) -> int:
         "--strict", action="store_true", help="指摘があれば終了コード1にする（既定は常に0）"
     )
 
+    p_check = sub.add_parser("check-sources", help="取り込み元の更新を調べる（読み取り専用）")
+    p_check.add_argument("root", help="ナレッジフォルダ")
+    p_check.add_argument("--online", action="store_true", help="URLへのアクセスを許可する")
+    p_check.add_argument("--timeout", type=float, default=30, help="URL取得のタイムアウト（秒）")
+
     p_scan = sub.add_parser("scan", help="フォルダの一覧・件数・内訳と除外要約を表示する（読み取り専用）")
     p_scan.add_argument("path", help="資料フォルダ")
     p_scan.add_argument("--no-recursive", action="store_true", help="サブフォルダを含めない")
@@ -1298,6 +1431,12 @@ def main(argv: list[str] | None = None) -> int:
     p_refs.add_argument("--json", action="store_true", help="JSONで出力する")
 
     args = parser.parse_args(argv)
+    if args.command == "check-sources":
+        try:
+            return check_sources(Path(args.root), args.online, args.timeout)
+        except (OSError, ValueError) as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
     if args.command == "lint":
         try:
             findings = lint(Path(args.root))
