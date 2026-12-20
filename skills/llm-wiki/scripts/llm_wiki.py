@@ -1310,9 +1310,9 @@ def init_templates(link_style: str, theme: str) -> dict[str, str]:
         "wiki/index.md": (
             "# 目次\n\n## 概要\n\n"
             f"- {overview_link} - wiki 全体の統合見解\n\n"
-            "## 概念\n\n（まだ無い）\n\n"
-            "## 実体\n\n（まだ無い）\n\n"
-            "## 統合見解\n\n（まだ無い）\n"
+            "## 概念\n\n<!-- 例: - ページ名へのリンク - 一行要約 -->\n（まだ無い）\n\n"
+            "## 実体\n\n<!-- 例: - ページ名へのリンク - 一行要約 -->\n（まだ無い）\n\n"
+            "## 統合見解\n\n<!-- 例: - ページ名へのリンク - 一行要約 -->\n（まだ無い）\n"
         ),
         "wiki/log.md": "# ログ\n",
         "wiki/overview.md": "# 概要\n\n（まだ資料の取り込みは無い）\n",

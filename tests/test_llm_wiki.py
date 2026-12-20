@@ -732,7 +732,19 @@ class ScanManifestTest(unittest.TestCase):
         result = llm_wiki.init_wiki(root, "markdown", "認証")
         self.assertIn("SCHEMA.md", result["created"])
         self.assertIn("link_style: markdown", (root / "SCHEMA.md").read_text(encoding="utf-8"))
-        self.assertIn("[overview](overview.md)", (root / "wiki/index.md").read_text(encoding="utf-8"))
+        for style in ("markdown", "wikilink"):
+            with self.subTest(link_style=style):
+                target = root if style == "markdown" else Path(self.tmp.name) / "wikilink"
+                if style == "wikilink":
+                    llm_wiki.init_wiki(target)
+                index = (target / "wiki/index.md").read_text(encoding="utf-8")
+                overview = "[overview](overview.md)" if style == "markdown" else "[[overview]]"
+                self.assertIn(f"- {overview} - wiki 全体の統合見解", index)
+                for section in ("概念", "実体", "統合見解"):
+                    self.assertIn(f"## {section}\n\n<!-- 例: - ページ名へのリンク - 一行要約 -->\n（まだ無い）\n", index)
+                findings = llm_wiki.lint(target)
+                self.assertEqual(findings["リンク切れ"], [])
+                self.assertEqual(findings["未作成ページ候補・意図の要確認"], [])
         self.assertIn("## タグ一覧", (root / "SCHEMA.md").read_text(encoding="utf-8"))
         for rel in ("raw/assets", "raw/extracts", "raw/manifests", "wiki/concepts", "wiki/entities", "wiki/syntheses"):
             self.assertTrue((root / rel).is_dir())
