@@ -244,6 +244,15 @@ class CheckSourcesTest(unittest.TestCase):
             code = llm_wiki.main(["check-sources", str(self.base), *args])
         return code, output.getvalue()
 
+    def assert_url_request(self, opener, url, timeout=30):
+        opener.assert_called_once()
+        args, kwargs = opener.call_args
+        self.assertEqual(len(args), 1)
+        self.assertIsInstance(args[0], llm_wiki.request.Request)
+        self.assertEqual(args[0].full_url, url)
+        self.assertEqual(args[0].get_header("User-agent"), "llm-wiki-check-sources/1.0")
+        self.assertEqual(kwargs, {"timeout": timeout})
+
     def test_local_sources(self):
         write(self.base / "a.txt", "abc")
         digest = hashlib.sha256(b"abc").hexdigest()
@@ -290,6 +299,48 @@ class CheckSourcesTest(unittest.TestCase):
         self.assertIn("変更あり: 1件", output)
         self.assertIn("不一致: SHA-256", output)
 
+    def test_online_matching_body_changed_headers(self):
+        digest = hashlib.sha256(b"abc").hexdigest()
+        modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+        for confirmation in (False, True):
+            prefix = "確認先" if confirmation else ""
+            url_field = "確認先URL" if confirmation else "元の場所"
+            for headers in (
+                    {"ETag": '"new"', "Last-Modified": modified},
+                    {"ETag": '"old"', "Last-Modified": "Thu, 22 Oct 2015 07:28:00 GMT"},
+                    {"ETag": '"new"', "Last-Modified": "Thu, 22 Oct 2015 07:28:00 GMT"},
+                    {"ETag": '"new"'}):
+                with self.subTest(confirmation=confirmation, headers=headers):
+                    write(self.base / "sources.md",
+                          f"## S-001\n- {url_field}: https://example.test/\n"
+                          f'- {prefix}ETag: "old"\n- {prefix}Last-Modified: {modified}\n'
+                          f"- {prefix}ハッシュ: {digest}\n")
+                    body = io.BytesIO(b"abc")
+                    body.headers = headers
+                    with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
+                        code, output = self.run_check("--online")
+                    self.assert_url_request(opener, "https://example.test/")
+                    self.assertEqual(code, 0)
+                    self.assertIn("変更なし: 1件", output)
+                    self.assertIn("変更あり: 0件", output)
+                    self.assertIn("一致: SHA-256（ヘッダー差異あり）", output)
+
+    def test_online_without_hash_uses_headers(self):
+        for etag, expected_code, expected in (
+                ('"old"', 0, "一致: ETag"),
+                ('"new"', 1, "不一致: ETag"),
+                (None, 0, "取得できない比較項目: ETag")):
+            with self.subTest(etag=etag):
+                write(self.base / "sources.md",
+                      '## S-001\n- 確認先URL: https://example.test/\n'
+                      '- 確認先ETag: "old"\n- 確認先ハッシュ: 不明\n')
+                body = io.BytesIO(b"abc")
+                body.headers = {"ETag": etag} if etag else {}
+                with patch.object(llm_wiki.request, "urlopen", return_value=body):
+                    code, output = self.run_check("--online")
+                self.assertEqual(code, expected_code)
+                self.assertIn(expected, output)
+
     def test_dynamic_online_source(self):
         digest = hashlib.sha256(b"old").hexdigest()
         write(self.base / "sources-extra.md",
@@ -300,7 +351,7 @@ class CheckSourcesTest(unittest.TestCase):
         with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener, \
                 patch.object(body, "read", wraps=body.read) as read:
             code, output = self.run_check("--online")
-        opener.assert_called_once_with("https://example.test/", timeout=30)
+        self.assert_url_request(opener, "https://example.test/")
         read.assert_not_called()
         self.assertEqual(code, 0)
         for item in ("変更あり: 0件", "消えた: 0件", "調べられない: 1件",
@@ -321,7 +372,7 @@ class CheckSourcesTest(unittest.TestCase):
                 body.headers = {"ETag": '"new"', "Last-Modified": "Thu, 22 Oct 2015 07:28:00 GMT"}
                 with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
                     code, output = self.run_check("--online")
-                opener.assert_called_once_with("https://example.test/README.md", timeout=30)
+                self.assert_url_request(opener, "https://example.test/README.md")
                 self.assertEqual(code, 1)
                 self.assertIn("変更あり: 1件", output)
                 self.assertIn("確認先URL / 不一致: ETag、Last-Modified、SHA-256", output)
@@ -342,7 +393,7 @@ class CheckSourcesTest(unittest.TestCase):
         with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener, \
                 patch.object(llm_wiki, "check_local_source") as local:
             code, output = self.run_check("--online")
-        opener.assert_called_once_with("http://example.test/a.txt", timeout=30)
+        self.assert_url_request(opener, "http://example.test/a.txt")
         local.assert_not_called()
         self.assertEqual(code, 0)
         self.assertIn("変更なし: 1件", output)
@@ -368,7 +419,7 @@ class CheckSourcesTest(unittest.TestCase):
                     body.headers = {}
                     with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
                         code, output = self.run_check("--online")
-                    opener.assert_called_once_with(url, timeout=30)
+                    self.assert_url_request(opener, url)
                     self.assertEqual(code, 0)
                     self.assertIn("確認先URL / 基準なし", output)
 
@@ -385,7 +436,7 @@ class CheckSourcesTest(unittest.TestCase):
                 body.headers = {}
                 with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
                     code, output = self.run_check("--online")
-                opener.assert_called_once_with(expected, timeout=30)
+                self.assert_url_request(opener, expected)
                 self.assertEqual(code, 0)
                 self.assertIn("確認先URL / 基準なし", output)
 
@@ -403,7 +454,7 @@ class CheckSourcesTest(unittest.TestCase):
         body.headers = {}
         with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
             code, output = self.run_check("--online")
-        opener.assert_called_once_with("https://example.test/", timeout=30)
+        self.assert_url_request(opener, "https://example.test/")
         self.assertEqual(code, 0)
         self.assertIn("変更なし: 2件", output)
         self.assertIn("調べられない: 1件", output)
@@ -418,7 +469,7 @@ class CheckSourcesTest(unittest.TestCase):
         failure = HTTPError(url, 404, "error", {}, None)
         with patch.object(llm_wiki.request, "urlopen", side_effect=failure) as opener:
             code, output = self.run_check("--online")
-        opener.assert_called_once_with(url, timeout=30)
+        self.assert_url_request(opener, url)
         self.assertEqual(code, 1)
         self.assertIn("消えた: 1件", output)
         self.assertIn("確認先URL / HTTP 404", output)
@@ -434,7 +485,7 @@ class CheckSourcesTest(unittest.TestCase):
         body.headers = {"ETag": '"remote"', "Last-Modified": "Thu, 22 Oct 2015 07:28:00 GMT"}
         with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
             code, output = self.run_check("--online")
-        opener.assert_called_once_with("https://example.test/a.md", timeout=30)
+        self.assert_url_request(opener, "https://example.test/a.md")
         self.assertEqual(code, 0)
         self.assertIn("調べられない: 1件", output)
         self.assertIn("確認先URL / 基準なし", output)

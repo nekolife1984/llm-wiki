@@ -995,7 +995,8 @@ def check_local_source(path: Path, record: Record) -> tuple[str, str]:
 
 def check_url_source(url: str, record: Record, timeout: float, *, confirmation: bool = False) -> tuple[str, str]:
     try:
-        with request.urlopen(url, timeout=timeout) as response:
+        url_request = request.Request(url, headers={"User-Agent": "llm-wiki-check-sources/1.0"})
+        with request.urlopen(url_request, timeout=timeout) as response:
             if record.field("更新確認") == "動的" and not confirmation:
                 return "調べられない", "取得成功（更新比較なし）"
             current = {name: response.headers.get(name, "") for name in ("ETag", "Last-Modified")}
@@ -1024,6 +1025,8 @@ def check_url_source(url: str, record: Record, timeout: float, *, confirmation: 
     if baseline_hash:
         comparisons["SHA-256"] = baseline_hash.group(1).lower() == current["SHA-256"]
     status, reason = source_comparison(comparisons)
+    if comparisons.get("SHA-256") is True and status == "変更あり":
+        status, reason = "変更なし", "一致: SHA-256（ヘッダー差異あり）"
     if missing and status != "変更あり" and "SHA-256" not in comparisons:
         status, reason = "調べられない", "取得できない比較項目: " + "、".join(missing)
     return status, reason + " / 現在: " + "、".join(
