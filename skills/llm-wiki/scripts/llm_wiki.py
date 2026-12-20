@@ -964,6 +964,8 @@ def check_local_source(path: Path, record: Record) -> tuple[str, str]:
         if is_secret_path(path) or is_secret_path(path.resolve()):
             return "調べられない", "秘密情報ファイルのため開かない"
         info = path.stat()
+        if record.field("更新確認") == "動的":
+            return "調べられない", "元の場所は存在する（更新比較なし）"
         if stat.S_ISDIR(info.st_mode):
             return "調べられない", "フォルダは存在する（マニフェスト照合を実施）"
         if not stat.S_ISREG(info.st_mode):
@@ -992,12 +994,15 @@ def check_local_source(path: Path, record: Record) -> tuple[str, str]:
 def check_url_source(url: str, record: Record, timeout: float) -> tuple[str, str]:
     try:
         with request.urlopen(url, timeout=timeout) as response:
+            if record.field("更新確認") == "動的":
+                return "調べられない", "取得成功（更新比較なし）"
             current = {name: response.headers.get(name, "") for name in ("ETag", "Last-Modified")}
             digest = hashlib.sha256()
             for chunk in iter(lambda: response.read(65536), b""):
                 digest.update(chunk)
             current["SHA-256"] = digest.hexdigest()
     except error.HTTPError as exc:
+        # 動的ページでも確実な不存在は通常の資料と同じように報告する。
         if exc.code in (404, 410):
             return "消えた", f"HTTP {exc.code}"
         return "調べられない", f"取得失敗: HTTP {exc.code}"
@@ -1052,6 +1057,8 @@ def check_sources(root: Path, online: bool = False, timeout: float = 30) -> int:
                 status, reason = "調べられない", "未対応のURL"
             else:
                 status, reason = check_local_source(root / Path(origin).expanduser(), record)
+            if record.field("更新確認") == "動的":
+                reason = "動的ページ（存在確認のみ） / " + reason
             storage = source_baseline(md_link_dest(record.field("保管先")))
             if record.field("方式") == "copy" and storage:
                 target = (root / storage).resolve()
