@@ -290,6 +290,69 @@ class CheckSourcesTest(unittest.TestCase):
         self.assertIn("変更あり: 1件", output)
         self.assertIn("不一致: SHA-256", output)
 
+    def test_dynamic_online_source(self):
+        digest = hashlib.sha256(b"old").hexdigest()
+        write(self.base / "sources-extra.md",
+              '## S-001\n- 元の場所: https://example.test/\n- ETag: "old"\n'
+              f"- ハッシュ: {digest}\n- 更新確認: 動的\n")
+        body = io.BytesIO(b"new")
+        body.headers = {"ETag": '"new"'}
+        with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener, \
+                patch.object(body, "read", wraps=body.read) as read:
+            code, output = self.run_check("--online")
+        opener.assert_called_once_with("https://example.test/", timeout=30)
+        read.assert_not_called()
+        self.assertEqual(code, 0)
+        for item in ("変更あり: 0件", "消えた: 0件", "調べられない: 1件",
+                     "動的ページ", "取得成功"):
+            self.assertIn(item, output)
+
+    def test_dynamic_online_failure(self):
+        write(self.base / "sources.md",
+              "## S-001\n- 元の場所: https://example.test/\n- 更新確認: 動的\n")
+        for http_status, expected_code, expected_count in (
+                (403, 0, "調べられない: 1件"),
+                (404, 1, "消えた: 1件"),
+                (410, 1, "消えた: 1件")):
+            with self.subTest(http_status=http_status):
+                failure = HTTPError("https://example.test/", http_status, "error", {}, None)
+                with patch.object(llm_wiki.request, "urlopen", side_effect=failure):
+                    code, output = self.run_check("--online")
+                self.assertEqual(code, expected_code)
+                self.assertIn(expected_count, output)
+                self.assertIn("動的ページ", output)
+                self.assertIn(f"HTTP {http_status}", output)
+
+    def test_dynamic_offline_source(self):
+        write(self.base / "sources.md",
+              "## S-001\n- 元の場所: https://example.test/\n- 更新確認: 動的\n")
+        with patch.object(llm_wiki.request, "urlopen") as opener:
+            code, output = self.run_check()
+        opener.assert_not_called()
+        self.assertEqual(code, 0)
+        for item in ("変更あり: 0件", "消えた: 0件", "調べられない: 1件",
+                     "動的ページ", "--online 未指定"):
+            self.assertIn(item, output)
+
+    def test_dynamic_local_source(self):
+        write(self.base / "a.txt", "new")
+        digest = hashlib.sha256(b"old").hexdigest()
+        write(self.base / "sources.md",
+              f"## S-001\n- 元の場所: a.txt\n- ハッシュ: {digest}\n"
+              "- サイズ: 100 bytes\n- 更新日時: 2020-01-01T00:00:00\n- 更新確認: 動的\n")
+        with patch.object(llm_wiki, "sha256_of") as digest_file:
+            code, output = self.run_check()
+        digest_file.assert_not_called()
+        self.assertEqual(code, 0)
+        for item in ("変更あり: 0件", "消えた: 0件", "調べられない: 1件",
+                     "動的ページ", "元の場所は存在する"):
+            self.assertIn(item, output)
+        (self.base / "a.txt").unlink()
+        code, output = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("消えた: 1件", output)
+        self.assertIn("動的ページ", output)
+
     def test_secret_and_offline(self):
         write(self.base / ".env", "secret")
         write(self.base / "wiki/secret.md", "S-001")
