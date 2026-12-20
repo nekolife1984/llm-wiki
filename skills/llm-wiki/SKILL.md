@@ -150,6 +150,7 @@ argument-hint: "[init|ingest|query|lint|log|delete] [資料・フォルダ・リ
 
 PDF・Office 文書は通常、原本を reference し、元の場所を台帳に記録したうえで extract 方式で `raw/extracts/S-xxx-資料名.md` に抽出テキストを置く。
 冒頭に台帳ID・元の場所・抽出日を記録する。表・図・脚注・スキャン PDF も確認し、必要に応じて OCR を使う。
+同梱の `scripts/llm_wiki.py extract <ナレッジフォルダ> <資料ファイル> --id S-xxx` で docx・xlsx・pptx・PDF（pdftotext が必要）の本文をローカル抽出できる。図表の再構成・OCR は対象外。
 画像は保全が必要なら `raw/assets/` に copy し、安定した管理場所があれば reference する。抽出テキストを保存する場合は `raw/extracts/` を使う。
 ページには画像の内容・読めた文字・出典を残し、画像だけから分からない事実を断定しない。
 変換ツールは環境に応じて選び、ローカル変換を優先する。機密情報・個人情報を含む資料を外部変換サービスへ無断で送らず、送信が必要なら事前にユーザーに確認する。

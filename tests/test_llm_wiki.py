@@ -1,6 +1,8 @@
 import hashlib
 import io
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
+from datetime import date
+from zipfile import ZipFile
 from unittest.mock import patch
 from urllib.error import HTTPError
 import importlib.util
@@ -581,6 +583,208 @@ class ScanManifestTest(unittest.TestCase):
         self.assertFalse((root2 / "raw").exists())
         with self.assertRaises(ValueError):
             llm_wiki.search_ledger(root2, "  ")
+
+
+class ExtractTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.root = self.base / "wiki"
+        self.root.mkdir()
+
+    def make_zip(self, name, parts):
+        path = self.base / name
+        with ZipFile(path, "w") as archive:
+            for member, xml in parts.items():
+                archive.writestr(member, xml)
+        return path
+
+    def make_docx(self, body, name="資料.docx"):
+        return self.make_zip(name, {
+            "word/document.xml": f'<w:document xmlns:w="urn:word"><w:body>{body}</w:body></w:document>',
+        })
+
+    def run_extract(self, source, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = llm_wiki.main(["extract", str(self.root), str(source), "--id", "S-123", *args])
+        return code, stderr.getvalue()
+
+    def output(self, source):
+        return self.root / "raw/extracts" / f"S-123-{source.stem}.md"
+
+    def test_docx(self):
+        source = self.make_docx(
+            "<w:p><w:r><w:t>First </w:t></w:r><w:r><w:t>paragraph</w:t></w:r></w:p>"
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc>"
+            "<w:tc><w:p><w:r><w:t>Cell B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+            "<w:p><w:r><w:t>Last paragraph</w:t></w:r></w:p>"
+        )
+        before = source.read_bytes(), source.stat().st_mtime_ns
+        self.assertEqual(self.run_extract(source), (0, ""))
+        text = self.output(source).read_text(encoding="utf-8")
+        self.assertIn(f"- 台帳ID: S-123\n- 元の場所: {source}\n- 抽出日: {date.today()}", text)
+        self.assertIn("First paragraph\n\nCell A | Cell B\n\nLast paragraph", text)
+        self.assertEqual(before, (source.read_bytes(), source.stat().st_mtime_ns))
+
+    def test_xlsx(self):
+        source = self.make_zip("book.xlsx", {
+            "xl/workbook.xml": '<workbook xmlns="urn:sheet" xmlns:r="urn:rel"><sheets>'
+                '<sheet name="First" r:id="r2"/><sheet name="Second" r:id="r1"/></sheets></workbook>',
+            "xl/_rels/workbook.xml.rels": '<Relationships xmlns="urn:package">'
+                '<Relationship Id="r1" Target="/xl/worksheets/sheet1.xml"/>'
+                '<Relationship Id="r2" Target="worksheets/sheet2.xml"/></Relationships>',
+            "xl/sharedStrings.xml": '<sst xmlns="urn:sheet"><si><r><t>Shared </t></r>'
+                '<r><t>text</t></r></si></sst>',
+            "xl/worksheets/sheet2.xml": '<worksheet xmlns="urn:sheet"><sheetData><row>'
+                '<c t="s"><v>0</v></c><c t="inlineStr"><is><t>Inline text</t></is></c>'
+                '<c><v>42</v></c></row></sheetData></worksheet>',
+            "xl/worksheets/sheet1.xml": '<worksheet xmlns="urn:sheet"><sheetData><row>'
+                '<c t="inlineStr"><is><t>Second sheet data</t></is></c></row></sheetData></worksheet>',
+        })
+        self.assertEqual(self.run_extract(source), (0, ""))
+        text = self.output(source).read_text(encoding="utf-8")
+        self.assertIn("## First\n\nShared text | Inline text | 42\n\n## Second\n\nSecond sheet data", text)
+
+    def test_docx_breaks_and_tabs(self):
+        source = self.make_docx(
+            '<w:p><w:pPr><w:tabs><w:tab w:pos="720"/></w:tabs></w:pPr>'
+            '<w:r><w:t>First line</w:t><w:br/><w:t>Second line</w:t></w:r>'
+            '<w:r><w:tab/><w:t>Tabbed text</w:t></w:r></w:p>'
+            '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t><w:br/>'
+            '<w:t>line</w:t><w:tab/><w:t>tab</w:t></w:r></w:p></w:tc></w:tr></w:tbl>'
+        )
+        self.assertEqual(self.run_extract(source), (0, ""))
+        text = self.output(source).read_text(encoding="utf-8")
+        self.assertIn("First line\nSecond line\tTabbed text\n\nCell\nline\ttab", text)
+
+    def test_xlsx_sparse_columns(self):
+        source = self.make_zip("sparse.xlsx", {
+            "xl/workbook.xml": '<workbook xmlns="urn:sheet" xmlns:r="urn:rel"><sheets>'
+                '<sheet name="Sparse" r:id="r1"/></sheets></workbook>',
+            "xl/_rels/workbook.xml.rels": '<Relationships xmlns="urn:package">'
+                '<Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>',
+            "xl/worksheets/sheet1.xml": '<worksheet xmlns="urn:sheet"><sheetData>'
+                '<row><c r="B1" t="inlineStr"><is><t>Column B</t></is></c>'
+                '<c r="D1"><v>42</v></c><c r="E1"/><c><v>43</v></c></row>'
+                '<row><c r="Z2"><v>26</v></c><c r="AB2"><v>28</v></c></row>'
+                '</sheetData></worksheet>',
+        })
+        self.assertEqual(self.run_extract(source), (0, ""))
+        text = self.output(source).read_text(encoding="utf-8")
+        self.assertIn("| Column B |  | 42 |  | 43\n" + " | " * 25 + "26 |  | 28", text)
+
+    def test_pptx(self):
+        def slide(content):
+            return f'<p:sld xmlns:p="urn:ppt" xmlns:a="urn:drawing"><a:p><a:r><a:t>{content}</a:t></a:r></a:p></p:sld>'
+        source = self.make_zip("slides.pptx", {
+            "ppt/slides/slide10.xml": slide("Tenth slide"),
+            "ppt/slides/slide2.xml": slide("Second slide"),
+        })
+        self.assertEqual(self.run_extract(source), (0, ""))
+        text = self.output(source).read_text(encoding="utf-8")
+        self.assertIn("## スライド 2\n\nSecond slide\n\n## スライド 10\n\nTenth slide", text)
+
+    def test_pptx_presentation_order(self):
+        def slide(content):
+            return f'<p:sld xmlns:p="urn:ppt" xmlns:a="urn:drawing"><a:p><a:r><a:t>{content}</a:t></a:r></a:p></p:sld>'
+        parts = {
+            "ppt/presentation.xml": '<p:presentation xmlns:p="urn:ppt" xmlns:r="urn:rel">'
+                '<p:sldIdLst><p:sldId id="256" r:id="r10"/><p:sldId id="257" r:id="r2"/>'
+                '</p:sldIdLst></p:presentation>',
+            "ppt/_rels/presentation.xml.rels": '<Relationships xmlns="urn:package">'
+                '<Relationship Id="r2" Target="/ppt/slides/slide2.xml"/>'
+                '<Relationship Id="r10" Target="slides/slide10.xml"/></Relationships>',
+            "ppt/slides/slide2.xml": slide("Second slide"),
+            "ppt/slides/slide10.xml": slide("Tenth slide"),
+        }
+        source = self.make_zip("ordered.pptx", parts)
+        self.assertEqual(self.run_extract(source), (0, ""))
+        text = self.output(source).read_text(encoding="utf-8")
+        self.assertIn("## スライド 1\n\nTenth slide\n\n## スライド 2\n\nSecond slide", text)
+
+        # 一部の relationship が解決できない場合も全スライドを番号順に抽出する。
+        parts["ppt/_rels/presentation.xml.rels"] = parts["ppt/_rels/presentation.xml.rels"].replace(
+            'Id="r2"', 'Id="missing"')
+        source = self.make_zip("unresolved.pptx", parts)
+        self.assertEqual(self.run_extract(source), (0, ""))
+        text = self.output(source).read_text(encoding="utf-8")
+        self.assertIn("## スライド 2\n\nSecond slide\n\n## スライド 10\n\nTenth slide", text)
+
+    @unittest.skipUnless(shutil.which("pdftotext"), "pdftotext が必要")
+    def test_pdf(self):
+        source = self.base / "pages.pdf"
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ]
+        for message in (b"First page text", b"Second page text"):
+            stream = b"BT /F1 12 Tf 72 720 Td (" + message + b") Tj ET"
+            objects.append(f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream")
+        pdf = b"%PDF-1.4\n"
+        offsets = []
+        for number, obj in enumerate(objects, 1):
+            offsets.append(len(pdf))
+            pdf += f"{number} 0 obj\n".encode() + obj + b"\nendobj\n"
+        xref = len(pdf)
+        pdf += f"xref\n0 {len(objects)+1}\n0000000000 65535 f \n".encode()
+        for offset in offsets:
+            pdf += f"{offset:010d} 00000 n \n".encode()
+        pdf += f"trailer\n<< /Size {len(objects)+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+        source.write_bytes(pdf)
+        self.assertEqual(self.run_extract(source), (0, ""))
+        self.assertIn("## ページ 1\n\nFirst page text\n\n## ページ 2\n\nSecond page text",
+                      self.output(source).read_text(encoding="utf-8"))
+
+    def test_pdf_without_pdftotext(self):
+        source = self.base / "file.pdf"
+        source.touch()
+        with patch.object(llm_wiki.shutil, "which", return_value=None):
+            code, stderr = self.run_extract(source)
+        self.assertEqual(code, 2)
+        self.assertIn("pdftotext", stderr)
+        self.assertFalse(self.output(source).exists())
+
+    def test_empty_warning(self):
+        source = self.make_zip("empty.pptx", {
+            "ppt/slides/slide1.xml": '<p:sld xmlns:p="urn:ppt" xmlns:a="urn:drawing"><a:p><a:r><a:t>    短い </a:t></a:r></a:p></p:sld>',
+        })
+        code, stderr = self.run_extract(source)
+        self.assertEqual(code, 1)
+        self.assertIn("警告", stderr)
+        self.assertIn("スキャンPDF", stderr)
+        self.assertTrue(self.output(source).exists())
+
+    def test_overwrite(self):
+        source = self.make_docx("<w:p><w:r><w:t>Document text</w:t></w:r></w:p>")
+        output = self.output(source)
+        write(output, "existing")
+        code, stderr = self.run_extract(source)
+        self.assertEqual(code, 2)
+        self.assertIn("--force", stderr)
+        self.assertEqual(output.read_text(), "existing")
+        self.assertEqual(self.run_extract(source, "--force"), (0, ""))
+        self.assertIn("Document text", output.read_text())
+
+    def test_unsupported(self):
+        source = self.base / "file.txt"
+        source.touch()
+        code, stderr = self.run_extract(source)
+        self.assertEqual(code, 2)
+        for suffix in (".docx", ".xlsx", ".pptx", ".pdf"):
+            self.assertIn(suffix, stderr)
+        self.assertFalse(self.output(source).exists())
+
+    def test_secret_file(self):
+        source = self.make_docx("<w:p/>", ".env.docx")
+        code, stderr = self.run_extract(source)
+        self.assertEqual(code, 2)
+        self.assertIn("秘密情報", stderr)
+        self.assertFalse(self.output(source).exists())
 
 
 if __name__ == "__main__":
