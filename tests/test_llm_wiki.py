@@ -1024,7 +1024,10 @@ class ScanManifestTest(unittest.TestCase):
                 findings = llm_wiki.lint(target)
                 self.assertEqual(findings["リンク切れ"], [])
                 self.assertEqual(findings["未作成ページ候補・意図の要確認"], [])
-        self.assertIn("## タグ一覧", (root / "SCHEMA.md").read_text(encoding="utf-8"))
+        schema_text = (root / "SCHEMA.md").read_text(encoding="utf-8")
+        self.assertIn("## タグ一覧", schema_text)
+        self.assertIn("SVGの見本図", schema_text)
+        self.assertIn("SMILアニメーション", schema_text)
         for rel in ("raw/assets", "raw/extracts", "raw/manifests", "wiki/concepts", "wiki/entities", "wiki/syntheses"):
             self.assertTrue((root / rel).is_dir())
         # 既存ファイルは上書きしない
