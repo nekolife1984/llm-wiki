@@ -1026,7 +1026,12 @@ class ScanManifestTest(unittest.TestCase):
                 self.assertEqual(findings["未作成ページ候補・意図の要確認"], [])
         schema_text = (root / "SCHEMA.md").read_text(encoding="utf-8")
         self.assertIn("## タグ一覧", schema_text)
-        self.assertIn("SVGの見本図", schema_text)
+        self.assertIn("SVGの概念図", schema_text)
+        self.assertIn("具体例の絵より関係そのもの", schema_text)
+        self.assertIn("動きは概念の核", schema_text)
+        self.assertIn("図はスライド化せず", schema_text)
+        self.assertIn("具体が本質の場合は画面モックでよく", schema_text)
+        self.assertIn("無理にアニメーション化しない", schema_text)
         self.assertIn("SMILアニメーション", schema_text)
         for rel in ("raw/assets", "raw/extracts", "raw/manifests", "wiki/concepts", "wiki/entities", "wiki/syntheses"):
             self.assertTrue((root / rel).is_dir())
