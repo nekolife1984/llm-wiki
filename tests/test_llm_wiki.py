@@ -1,4 +1,8 @@
 import hashlib
+import io
+from contextlib import redirect_stdout
+from unittest.mock import patch
+from urllib.error import HTTPError
 import importlib.util
 import shutil
 import sys
@@ -41,6 +45,106 @@ def make_wiki(base: Path) -> Path:
         "## 出典\n\n- [S-001](../../sources.md#s-001) — 節\n",
     )
     return base
+
+
+class CheckSourcesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        write(self.base / "wiki/page.md", "sources: [S-001]\n[同じ資料](../sources.md#s-001)\n[資料](../sources.md#s-002)\nS-003")
+
+    def run_check(self, *args):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = llm_wiki.main(["check-sources", str(self.base), *args])
+        return code, output.getvalue()
+
+    def test_local_sources(self):
+        write(self.base / "a.txt", "abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        write(self.base / "sources.md",
+              f"## S-001\n- 元の場所: a.txt\n- ハッシュ: {digest}\n- サイズ: 3 bytes\n"
+              "## S-002\n- 元の場所: a.txt\n- サイズ: 4 bytes\n"
+              "## S-003\n- 元の場所: absent.txt\n")
+        write(self.base / "sources-extra.md",
+              "## S-004\n- 元の場所: a.txt\n"
+              "## S-005\n- 取り込み状態: 取り下げ\n")
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                  for p in self.base.rglob("*") if p.is_file()}
+        code, output = self.run_check()
+        self.assertEqual(code, 1)
+        for item in ("変更なし: 1件", "変更あり: 1件", "消えた: 1件",
+                     "調べられない: 1件", "対象外: 1件", "基準なし"):
+            self.assertIn(item, output)
+        self.assertEqual(output.count("wiki/page.md"), 3)
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                                 for p in self.base.rglob("*") if p.is_file()})
+
+    def test_excluded_sources_with_details(self):
+        write(self.base / "sources.md",
+              "## S-001\n- 元の場所: absent.txt\n- 取り込み状態: 取り下げ（2026-12-19、理由）\n"
+              "## S-002\n- 元の場所: absent.txt\n- 取り込み状態: 完全削除済み（2026-12-19）\n"
+              "## S-003\n- 元の場所: absent.txt\n- 取り込み状態: 取り下げ 2026-12-19\n")
+        code, output = self.run_check()
+        self.assertEqual(code, 0)
+        self.assertIn("対象外: 3件", output)
+        for sid in ("S-001", "S-002", "S-003"):
+            self.assertNotIn(sid, output)
+
+    def test_online_matching_headers_changed_body(self):
+        digest = hashlib.sha256(b"old").hexdigest()
+        modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+        write(self.base / "sources.md",
+              '## S-001\n- 元の場所: https://example.test/\n- ETag: "same"\n'
+              f"- Last-Modified: {modified}\n- ハッシュ: {digest}\n")
+        body = io.BytesIO(b"new")
+        body.headers = {"ETag": '"same"', "Last-Modified": modified}
+        with patch.object(llm_wiki.request, "urlopen", return_value=body):
+            code, output = self.run_check("--online")
+        self.assertEqual(code, 1)
+        self.assertIn("変更あり: 1件", output)
+        self.assertIn("不一致: SHA-256", output)
+
+    def test_secret_and_offline(self):
+        write(self.base / ".env", "secret")
+        write(self.base / "wiki/secret.md", "S-001")
+        write(self.base / "sources.md",
+              "## S-001\n- 元の場所: .env\n- ハッシュ: " + "0" * 64 +
+              "\n## S-002\n- 元の場所: https://example.test/\n")
+        original = llm_wiki.read_text
+        def safe_read(path):
+            self.assertNotIn(path.name, (".env", "secret.md"))
+            return original(path)
+        with patch.object(llm_wiki, "read_text", side_effect=safe_read), \
+                patch.object(llm_wiki, "sha256_of") as digest, \
+                patch.object(llm_wiki.request, "urlopen") as opener:
+            code, output = self.run_check()
+        digest.assert_not_called()
+        opener.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertIn("秘密情報ファイルのため開かない", output)
+        self.assertIn("--online 未指定", output)
+
+    def test_online(self):
+        write(self.base / "sources.md",
+              '## S-001\n- 元の場所: https://example.test/1\n- ETag: "old"\n'
+              '## S-002\n- 元の場所: https://example.test/2\n'
+              '## S-003\n- 元の場所: https://example.test/3\n')
+        def response():
+            body = io.BytesIO(b"abc")
+            body.headers = {"ETag": '"new"', "Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT"}
+            return body
+        with patch.object(llm_wiki.request, "urlopen", side_effect=[
+            response(), HTTPError("https://example.test/2", 404, "missing", {}, None), response()
+        ]) as opener:
+            code, output = self.run_check("--online", "--timeout", "5")
+        self.assertEqual(code, 1)
+        self.assertEqual(opener.call_count, 3)
+        self.assertEqual(opener.call_args.kwargs["timeout"], 5)
+        for item in ("変更あり: 1件", "消えた: 1件", "基準なし",
+                     'ETag="new"', hashlib.sha256(b"abc").hexdigest()):
+            self.assertIn(item, output)
 
 
 class LintTest(unittest.TestCase):
