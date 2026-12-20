@@ -295,7 +295,6 @@ CATEGORIES = [
     "リンク切れ",
     "未作成ページ候補・意図の要確認",
     "index 未掲載ページ",
-    "孤立ページ",
     "ページ名の重複",
     "出典台帳のID不存在・重複・出典リンクの所在不一致",
     "警告（reference 先の不存在）",
@@ -305,6 +304,7 @@ CATEGORIES = [
     "警告（コード由来ページの鮮度・消えたファイルに由来する記述）",
     "警告（完全削除済みIDへの参照）",
     "情報（タグ）",
+    "情報（孤立ページ）",
     "未確認",
 ]
 
@@ -729,8 +729,8 @@ def lint(root: Path) -> dict[str, list[str]]:
         if index_path.is_file() and p not in index_targets:
             findings["index 未掲載ページ"].append(rel(p))
         sources = {s for s in inbound.get(p, set()) if s not in (index_path, log_path)}
-        if not sources:
-            findings["孤立ページ"].append(rel(p))
+        if p != wiki / "overview.md" and not sources:
+            findings["情報（孤立ページ）"].append(rel(p))
 
     # フロントマター sources のID
     for p in pages:
@@ -1811,7 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
     p_lint.add_argument("root", nargs="?", default=".", help="ナレッジフォルダ（既定: カレント）")
     p_lint.add_argument("--json", action="store_true", help="JSONで出力する")
     p_lint.add_argument(
-        "--strict", action="store_true", help="指摘があれば終了コード1にする（既定は常に0）"
+        "--strict", action="store_true", help="情報・未確認以外の指摘があれば終了コード1にする（既定は常に0）"
     )
 
     p_convert = sub.add_parser("convert-links", help="wiki のページリンク形式を変換する（既定は差分表示）")
@@ -1900,7 +1900,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(findings, ensure_ascii=False, indent=2))
         else:
             print_lint(findings)
-        if args.strict and any(findings[c] for c in CATEGORIES if c not in ("未確認", "情報（タグ）")):
+        if args.strict and any(findings[c] for c in CATEGORIES if c not in ("未確認", "情報（タグ）", "情報（孤立ページ）")):
             return 1
         return 0
     if args.command == "scan":
