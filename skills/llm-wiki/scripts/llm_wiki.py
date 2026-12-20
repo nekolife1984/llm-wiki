@@ -12,6 +12,7 @@ import codecs
 import difflib
 import fnmatch
 import hashlib
+import html
 import http.client
 import json
 import os
@@ -19,6 +20,7 @@ import posixpath
 import re
 import shutil
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,7 @@ import zipfile
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 from urllib import request, error
 from xml.etree import ElementTree as ET
 
@@ -991,10 +993,10 @@ def check_local_source(path: Path, record: Record) -> tuple[str, str]:
         return "調べられない", f"読取失敗: {exc}"
 
 
-def check_url_source(url: str, record: Record, timeout: float) -> tuple[str, str]:
+def check_url_source(url: str, record: Record, timeout: float, *, confirmation: bool = False) -> tuple[str, str]:
     try:
         with request.urlopen(url, timeout=timeout) as response:
-            if record.field("更新確認") == "動的":
+            if record.field("更新確認") == "動的" and not confirmation:
                 return "調べられない", "取得成功（更新比較なし）"
             current = {name: response.headers.get(name, "") for name in ("ETag", "Last-Modified")}
             digest = hashlib.sha256()
@@ -1010,14 +1012,15 @@ def check_url_source(url: str, record: Record, timeout: float) -> tuple[str, str
         return "調べられない", f"取得失敗: {exc}"
     comparisons = {}
     missing = []
+    prefix = "確認先" if confirmation else ""
     for name in ("ETag", "Last-Modified"):
-        baseline = source_baseline(record.field(name))
+        baseline = source_baseline(record.field(prefix + name))
         if baseline:
             if current[name]:
                 comparisons[name] = baseline == current[name]
             else:
                 missing.append(name)
-    baseline_hash = HASH_RE.search(record.field("ハッシュ"))
+    baseline_hash = HASH_RE.search(record.field(prefix + "ハッシュ"))
     if baseline_hash:
         comparisons["SHA-256"] = baseline_hash.group(1).lower() == current["SHA-256"]
     status, reason = source_comparison(comparisons)
@@ -1026,6 +1029,47 @@ def check_url_source(url: str, record: Record, timeout: float) -> tuple[str, str
     return status, reason + " / 現在: " + "、".join(
         f"{name}={value or 'なし'}" for name, value in current.items()
     )
+
+
+def confirmation_url_dest(value: str) -> str:
+    value = value.strip().strip("`")
+    # 欄全体のリンクを取り出し、URLのパーセントエンコードや括弧を保持する。
+    link = re.fullmatch(r"\[[^\]]*\]\((.*)\)", value)
+    if not link:
+        return value
+    destination = re.fullmatch(
+        r'''(<[^<>]*>|\S+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?''',
+        link.group(1).strip(),
+    )
+    if not destination:
+        raise ValueError("不正なURL")
+    url = destination.group(1)
+    if url.startswith("<") and url.endswith(">"):
+        url = url[1:-1]
+    return re.sub(
+        rf"\\([{re.escape(string.punctuation)}])|&(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);",
+        lambda match: match.group(1) if match.group(1) is not None else html.unescape(match.group()),
+        url,
+    )
+
+
+def check_confirmation_url(record: Record, online: bool, timeout: float) -> tuple[str, str]:
+    try:
+        url = confirmation_url_dest(record.field("確認先URL"))
+        if not source_baseline(url):
+            return "調べられない", "不明"
+        parsed = urlsplit(url)
+        if parsed.scheme not in ("http", "https"):
+            return "調べられない", "HTTP/HTTPS URL を指定してください"
+        if not parsed.hostname or re.search(r"[\s\x00-\x1f\x7f]", url):
+            return "調べられない", "不正なURL"
+        # ポート番号の形式・範囲も検証する。
+        _ = parsed.port
+    except (ValueError, IndexError):
+        return "調べられない", "不正なURL"
+    if not online:
+        return "調べられない", "--online 未指定"
+    return check_url_source(url, record, timeout, confirmation=True)
 
 
 def check_sources(root: Path, online: bool = False, timeout: float = 30) -> int:
@@ -1045,8 +1089,12 @@ def check_sources(root: Path, online: bool = False, timeout: float = 30) -> int:
             if re.match(r"(取り下げ|完全削除済み)([（\s]|$)", record.field("取り込み状態")):
                 excluded += 1
                 continue
-            origin = md_link_dest(record.field("元の場所"))
-            if not source_baseline(origin):
+            confirmation_url = record.field("確認先URL")
+            origin = "" if confirmation_url else md_link_dest(record.field("元の場所"))
+            if confirmation_url:
+                status, reason = check_confirmation_url(record, online, timeout)
+                reason = "確認先URL / " + reason
+            elif not source_baseline(origin):
                 status, reason = "調べられない", "元の場所が不明"
             elif origin.lower().startswith(("http://", "https://")):
                 if online:
@@ -1057,7 +1105,7 @@ def check_sources(root: Path, online: bool = False, timeout: float = 30) -> int:
                 status, reason = "調べられない", "未対応のURL"
             else:
                 status, reason = check_local_source(root / Path(origin).expanduser(), record)
-            if record.field("更新確認") == "動的":
+            if record.field("更新確認") == "動的" and not confirmation_url:
                 reason = "動的ページ（存在確認のみ） / " + reason
             storage = source_baseline(md_link_dest(record.field("保管先")))
             if record.field("方式") == "copy" and storage:
