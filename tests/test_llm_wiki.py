@@ -664,12 +664,39 @@ class LintTest(unittest.TestCase):
             self.assertEqual(findings["リンク切れ"], [], name)
             self.assertEqual(findings["index 未掲載ページ"], [], name)
             self.assertEqual(
-                findings["孤立ページ"], ["wiki/concepts/認証監査ログ.md"], name
+                findings["情報（孤立ページ）"], ["wiki/concepts/認証監査ログ.md"], name
             )
             self.assertEqual(len(findings["警告（reference 先の不存在）"]), 2, name)
             self.assertEqual(findings["警告（ハッシュ不一致）"], [], name)
             self.assertTrue(any("鮮度" in x for x in findings["未確認"]), name)
             self.assertEqual(findings["情報（タグ）"], [], name)
+
+    def test_lint_orphan_info_and_exit_code(self):
+        write(
+            self.base / "wiki/index.md",
+            "# 目次\n\n- [[overview]]\n- [[概念A]]\n- [[概念B]]\n- [[概念C]]\n- [[孤立]]\n",
+        )
+        write(self.base / "wiki/log.md", "# ログ\n\n[[孤立]]\n")
+        write(self.base / "wiki/overview.md", "# 概要\n\n[[概念A]]\n")
+        write(self.base / "wiki/concepts/概念A.md", "# 概念A\n\n[[概念B]]\n[概念C](概念C.md)\n")
+        write(self.base / "wiki/concepts/概念B.md", "# 概念B\n")
+        write(self.base / "wiki/concepts/概念C.md", "# 概念C\n")
+        write(self.base / "wiki/concepts/孤立.md", "# 孤立\n\n[[孤立]]\n")
+
+        findings = llm_wiki.lint(self.base)
+        self.assertEqual(findings["情報（孤立ページ）"], ["wiki/concepts/孤立.md"])
+        for cat, items in findings.items():
+            if cat not in ("情報（孤立ページ）", "未確認"):
+                self.assertEqual(items, [], cat)
+
+        for args in ([], ["--strict"]):
+            with self.subTest(args=args), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(llm_wiki.main(["lint", str(self.base), *args]), 0)
+                self.assertIn("| 情報（孤立ページ） | wiki/concepts/孤立.md |", output.getvalue())
+
+        write(self.base / "wiki/concepts/孤立.md", "# 孤立\n\n[リンク切れ](無い.md)\n")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(llm_wiki.main(["lint", str(self.base), "--strict"]), 1)
 
     def test_nested_list_embed_escape_and_shortcut_ref(self):
         write(
