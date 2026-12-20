@@ -307,6 +307,171 @@ class CheckSourcesTest(unittest.TestCase):
                      "動的ページ", "取得成功"):
             self.assertIn(item, output)
 
+    def test_confirmation_url(self):
+        digest = hashlib.sha256(b"old").hexdigest()
+        modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+        for dynamic in ("", "- 更新確認: 動的\n"):
+            with self.subTest(dynamic=dynamic):
+                write(self.base / "sources.md",
+                      "## S-001\n- 元の場所: https://example.test/\n"
+                      "- 確認先URL: [README](https://example.test/README.md)\n"
+                      f'- 確認先ETag: "old"\n- 確認先Last-Modified: {modified}\n- 確認先ハッシュ: {digest}\n'
+                      + dynamic)
+                body = io.BytesIO(b"new")
+                body.headers = {"ETag": '"new"', "Last-Modified": "Thu, 22 Oct 2015 07:28:00 GMT"}
+                with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
+                    code, output = self.run_check("--online")
+                opener.assert_called_once_with("https://example.test/README.md", timeout=30)
+                self.assertEqual(code, 1)
+                self.assertIn("変更あり: 1件", output)
+                self.assertIn("確認先URL / 不一致: ETag、Last-Modified、SHA-256", output)
+                self.assertNotIn("存在確認のみ", output)
+
+    def test_confirmation_url_local_source(self):
+        write(self.base / "raw/a.txt", "abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        confirmation_digest = hashlib.sha256(b"remote").hexdigest()
+        write(self.base / "sources.md",
+              "## S-001\n- 元の場所: absent.txt\n- 方式: copy\n- 保管先: raw/a.txt\n"
+              f"- 確認先URL: http://example.test/a.txt\n- ハッシュ: {digest}\n"
+              '- ETag: "original"\n- Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\n'
+              f'- 確認先ハッシュ: {confirmation_digest}\n- 確認先ETag: "remote"\n'
+              '- 確認先Last-Modified: Thu, 22 Oct 2015 07:28:00 GMT\n')
+        body = io.BytesIO(b"remote")
+        body.headers = {"ETag": '"remote"', "Last-Modified": "Thu, 22 Oct 2015 07:28:00 GMT"}
+        with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener, \
+                patch.object(llm_wiki, "check_local_source") as local:
+            code, output = self.run_check("--online")
+        opener.assert_called_once_with("http://example.test/a.txt", timeout=30)
+        local.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertIn("変更なし: 1件", output)
+        self.assertIn("確認先URL / 一致: ETag、Last-Modified、SHA-256", output)
+        self.assertIn("保管先: 存在する", output)
+        self.assertEqual(llm_wiki.lint(self.base)["警告（ハッシュ不一致）"], [])
+        write(self.base / "raw/a.txt", "remote")
+        findings = llm_wiki.lint(self.base)["警告（ハッシュ不一致）"]
+        self.assertEqual(len(findings), 1)
+        self.assertIn(f"記録 {digest} / 実測 {confirmation_digest}", findings[0])
+
+    def test_confirmation_url_preserves_destination(self):
+        for url in (
+                "https://en.wikipedia.org/w/api.php?action=query&prop=info%7Crevisions&titles=Example",
+                "https://example.test/Example%20page.md?q=a%26b",
+                "https://example.test/Example_(example).md",
+                "https://example.test/Example_(a_(b)).md?q=x%28y%29#section"):
+            for value in (url, f"[資料]({url})", f'[資料]({url} "title")',
+                          f'[資料](<{url}> "title")'):
+                with self.subTest(value=value):
+                    write(self.base / "sources.md", f"## S-001\n- 確認先URL: {value}\n")
+                    body = io.BytesIO(b"abc")
+                    body.headers = {}
+                    with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
+                        code, output = self.run_check("--online")
+                    opener.assert_called_once_with(url, timeout=30)
+                    self.assertEqual(code, 0)
+                    self.assertIn("確認先URL / 基準なし", output)
+
+    def test_confirmation_url_resolves_markdown_escapes(self):
+        escaped = r"https://example.test/Example_\(a\).md?q=a%20b%26c%7Cd&amp;page=2&#38;sort=asc"
+        decoded = "https://example.test/Example_(a).md?q=a%20b%26c%7Cd&page=2&sort=asc"
+        for value, expected in (
+                (f"[資料]({escaped})", decoded),
+                (f'[資料](<{escaped}> "title")', decoded),
+                (escaped, escaped)):
+            with self.subTest(value=value):
+                write(self.base / "sources.md", f"## S-001\n- 確認先URL: {value}\n")
+                body = io.BytesIO(b"abc")
+                body.headers = {}
+                with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
+                    code, output = self.run_check("--online")
+                opener.assert_called_once_with(expected, timeout=30)
+                self.assertEqual(code, 0)
+                self.assertIn("確認先URL / 基準なし", output)
+
+    def test_empty_confirmation_url_preserves_original_comparison(self):
+        write(self.base / "a b.txt", "abc")
+        digest = hashlib.sha256(b"abc").hexdigest()
+        other_digest = hashlib.sha256(b"other").hexdigest()
+        write(self.base / "sources.md",
+              f"## S-001\n- 元の場所: [資料](a%20b.txt)\n- ハッシュ: {digest}\n"
+              f"- 確認先URL: \n- 確認先ハッシュ: {other_digest}\n"
+              "## S-002\n- 元の場所: https://example.test/\n- 確認先URL:\n"
+              f"- ハッシュ: {digest}\n- 確認先ハッシュ: {other_digest}\n"
+              "## S-003\n- 元の場所: a b.txt\n- 確認先URL:\n- 更新確認: 動的\n")
+        body = io.BytesIO(b"abc")
+        body.headers = {}
+        with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
+            code, output = self.run_check("--online")
+        opener.assert_called_once_with("https://example.test/", timeout=30)
+        self.assertEqual(code, 0)
+        self.assertIn("変更なし: 2件", output)
+        self.assertIn("調べられない: 1件", output)
+        self.assertIn("動的ページ（存在確認のみ）", output)
+        self.assertNotIn("確認先URL /", output)
+
+    def test_confirmation_url_not_found(self):
+        url = "https://example.test/absent.md"
+        write(self.base / "sources.md",
+              f"## S-001\n- 元の場所: https://example.test/\n- 確認先URL: {url}\n"
+              "- 更新確認: 動的\n")
+        failure = HTTPError(url, 404, "error", {}, None)
+        with patch.object(llm_wiki.request, "urlopen", side_effect=failure) as opener:
+            code, output = self.run_check("--online")
+        opener.assert_called_once_with(url, timeout=30)
+        self.assertEqual(code, 1)
+        self.assertIn("消えた: 1件", output)
+        self.assertIn("確認先URL / HTTP 404", output)
+
+    def test_confirmation_url_without_baseline(self):
+        digest = hashlib.sha256(b"abc").hexdigest()
+        write(self.base / "sources.md",
+              "## S-001\n- 元の場所: https://example.test/\n"
+              "- 確認先URL: https://example.test/a.md\n"
+              f'- ハッシュ: {digest}\n- ETag: "original"\n'
+              '- Last-Modified: Wed, 21 Oct 2015 07:28:00 GMT\n')
+        body = io.BytesIO(b"abc")
+        body.headers = {"ETag": '"remote"', "Last-Modified": "Thu, 22 Oct 2015 07:28:00 GMT"}
+        with patch.object(llm_wiki.request, "urlopen", return_value=body) as opener:
+            code, output = self.run_check("--online")
+        opener.assert_called_once_with("https://example.test/a.md", timeout=30)
+        self.assertEqual(code, 0)
+        self.assertIn("調べられない: 1件", output)
+        self.assertIn("確認先URL / 基準なし", output)
+        self.assertIn(f'現在: ETag="remote"、Last-Modified=Thu, 22 Oct 2015 07:28:00 GMT、SHA-256={digest}', output)
+
+    def test_confirmation_url_offline(self):
+        write(self.base / "sources.md",
+              "## S-001\n- 元の場所: absent.txt\n- 更新確認: 動的\n"
+              "- 確認先URL: https://example.test/a.txt\n")
+        with patch.object(llm_wiki.request, "urlopen") as opener, \
+                patch.object(llm_wiki, "check_local_source") as local:
+            code, output = self.run_check()
+        opener.assert_not_called()
+        local.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertIn("調べられない: 1件", output)
+        self.assertIn("確認先URL / --online 未指定", output)
+
+    def test_invalid_confirmation_url(self):
+        for url, reason in (("不明", "不明"), ("なし", "不明"), ("未確認", "不明"),
+                            ("ftp://example.test/", "HTTP/HTTPS URL"),
+                            ("a.txt", "HTTP/HTTPS URL"), ("https://", "不正なURL"),
+                            ("https://example.test:invalid/", "不正なURL"),
+                            ("https://[invalid", "不正なURL"), ("[空]( )", "不正なURL")):
+            with self.subTest(url=url):
+                write(self.base / "sources.md",
+                      "## S-001\n- 元の場所: https://example.test/\n"
+                      f"- 確認先URL: {url}\n")
+                with patch.object(llm_wiki.request, "urlopen") as opener, \
+                        patch.object(llm_wiki, "check_local_source") as local:
+                    code, output = self.run_check("--online")
+                opener.assert_not_called()
+                local.assert_not_called()
+                self.assertEqual(code, 0)
+                self.assertIn("調べられない: 1件", output)
+                self.assertIn("確認先URL / " + reason, output)
+
     def test_dynamic_online_failure(self):
         write(self.base / "sources.md",
               "## S-001\n- 元の場所: https://example.test/\n- 更新確認: 動的\n")
