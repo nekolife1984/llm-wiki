@@ -12,16 +12,23 @@ import codecs
 import fnmatch
 import hashlib
 import http.client
-import stat
 import json
+import os
+import posixpath
 import re
+import shutil
+import stat
+import subprocess
 import sys
+import tempfile
 import unicodedata
+import zipfile
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote, unquote
 from urllib import request, error
+from xml.etree import ElementTree as ET
 
 LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
 FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
@@ -1374,6 +1381,188 @@ def find_refs(root: Path, terms: list[str]) -> dict:
     }
 
 
+def xml_text(element: ET.Element) -> str:
+    return "".join(node.text or "" for node in element.findall(".//{*}t"))
+
+
+def docx_paragraph_text(paragraph: ET.Element) -> str:
+    # 段落のタブ位置設定を本文のタブと混同しないよう、run 内の制御文字を拾う。
+    namespace = paragraph.tag.rsplit("}", 1)[0] + "}"
+    controls = {namespace + "br": "\n", namespace + "tab": "\t"}
+    run_controls = {node: controls[node.tag]
+                    for run in paragraph.iter(namespace + "r")
+                    for node in run if node.tag in controls}
+    parts = []
+    for node in paragraph.iter():
+        if node in run_controls:
+            parts.append(run_controls[node])
+        elif node.tag.endswith("}t"):
+            parts.append(node.text or "")
+    return "".join(parts)
+
+
+def extract_docx(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
+    body = ET.fromstring(archive.read("word/document.xml")).find(".//{*}body")
+    if body is None:
+        raise ValueError("Word 文書に本文がありません")
+    paragraphs = []
+    for element in body:
+        if element.tag.endswith("}p"):
+            paragraphs.append(docx_paragraph_text(element))
+        elif element.tag.endswith("}tbl"):
+            for row in element.findall("{*}tr"):
+                cells = [" ".join(docx_paragraph_text(p) for p in cell.findall(".//{*}p"))
+                         for cell in row.findall("{*}tc")]
+                if any(cell.strip() for cell in cells):
+                    paragraphs.append(" | ".join(cells))
+    return [("", "\n\n".join(paragraphs))]
+
+
+def extract_xlsx(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
+    workbook = ET.fromstring(archive.read("xl/workbook.xml"))
+    rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+    targets = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels}
+    strings = []
+    if "xl/sharedStrings.xml" in archive.namelist():
+        shared = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+        strings = [xml_text(item) for item in shared.findall("{*}si")]
+    sections = []
+    for sheet in workbook.findall(".//{*}sheet"):
+        rel_id = next(value for key, value in sheet.attrib.items() if key.endswith("}id"))
+        target = targets[rel_id]
+        path = posixpath.normpath(target.lstrip("/") if target.startswith("/")
+                                  else posixpath.join("xl", target))
+        data = ET.fromstring(archive.read(path))
+        rows = []
+        for row in data.findall(".//{*}sheetData/{*}row"):
+            cells = []
+            column = 0
+            for cell in row.findall("{*}c"):
+                value = cell.findtext("{*}v", default="")
+                if cell.get("t") == "s":
+                    value = strings[int(value)]
+                elif cell.get("t") == "inlineStr":
+                    value = xml_text(cell)
+                reference = re.fullmatch(r"([A-Z]{1,3})[1-9]\d*", cell.get("r", ""))
+                if reference:
+                    column = 0
+                    for letter in reference.group(1):
+                        column = column * 26 + ord(letter) - ord("A") + 1
+                    column -= 1
+                    if column >= 16384:
+                        raise ValueError("Excel のセル参照が列範囲を超えています")
+                if column >= len(cells):
+                    cells.extend([""] * (column + 1 - len(cells)))
+                cells[column] = value
+                column += 1
+            if any(cell.strip() for cell in cells):
+                rows.append(" | ".join(cells))
+        sections.append((sheet.attrib["name"], "\n".join(rows)))
+    return sections
+
+
+def extract_pptx(archive: zipfile.ZipFile) -> list[tuple[str, str]]:
+    names = set(archive.namelist())
+    try:
+        presentation = ET.fromstring(archive.read("ppt/presentation.xml"))
+        rels = ET.fromstring(archive.read("ppt/_rels/presentation.xml.rels"))
+        targets = {rel.attrib["Id"]: rel.attrib["Target"] for rel in rels
+                   if rel.get("TargetMode") != "External"}
+        ordered = []
+        for slide_id in presentation.findall("{*}sldIdLst/{*}sldId"):
+            rel_id = next(value for key, value in slide_id.attrib.items() if key.endswith("}id"))
+            target = targets[rel_id]
+            path = posixpath.normpath(target.lstrip("/") if target.startswith("/")
+                                      else posixpath.join("ppt", target))
+            if path not in names:
+                raise KeyError(path)
+            ordered.append(path)
+        slides = list(enumerate(ordered, 1))
+    except (KeyError, StopIteration, ET.ParseError):
+        slides = []
+    if not slides:
+        for name in names:
+            match = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name)
+            if match:
+                slides.append((int(match.group(1)), name))
+    sections = []
+    for number, name in sorted(slides):
+        slide = ET.fromstring(archive.read(name))
+        paragraphs = [xml_text(p) for p in slide.findall(".//{*}p")]
+        sections.append((f"スライド {number}", "\n\n".join(paragraphs)))
+    return sections
+
+
+def extract_pdf(source: Path) -> list[tuple[str, str]]:
+    executable = shutil.which("pdftotext")
+    if executable is None:
+        raise ValueError("PDF の抽出には pdftotext（Poppler）が必要です。インストールしてください")
+    result = subprocess.run(
+        [executable, "-enc", "UTF-8", str(source), "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    )
+    pages = result.stdout.decode("utf-8").split("\f")
+    if pages and not pages[-1].strip():
+        pages.pop()
+    return [(f"ページ {number}", page.strip()) for number, page in enumerate(pages, 1)]
+
+
+def extract_source(root: Path, source: Path, source_id: str, force: bool = False) -> int:
+    if not re.fullmatch(r"S-\d+", source_id):
+        raise ValueError("台帳IDは S-001 の形式で指定してください")
+    if is_secret_path(source.absolute()) or is_secret_path(source.resolve()):
+        raise ValueError("秘密情報ファイルは抽出対象外です")
+    source = source.absolute()
+    suffix = source.suffix.lower()
+    extractors = {".docx": extract_docx, ".xlsx": extract_xlsx, ".pptx": extract_pptx}
+    if suffix not in extractors and suffix != ".pdf":
+        raise ValueError("未対応の拡張子です。対応形式: .docx, .xlsx, .pptx, .pdf")
+    if not root.is_dir():
+        raise ValueError("ナレッジフォルダが存在しません")
+    if not source.is_file():
+        raise ValueError("資料ファイルが存在しません")
+    output = root / "raw" / "extracts" / f"{source_id}-{source.stem}.md"
+    if (output.exists() or output.is_symlink()) and not force:
+        raise ValueError(f"既存ファイルがあるため上書きしない: {output}（上書きは --force）")
+    if source.resolve() == output.resolve():
+        raise ValueError("抽出先と原本が同じファイルを指しています")
+    if suffix == ".pdf":
+        sections = extract_pdf(source)
+    else:
+        with zipfile.ZipFile(source) as archive:
+            sections = extractors[suffix](archive)
+    text = [
+        f"# {source.stem}（抽出テキスト）",
+        f"- 台帳ID: {source_id}\n- 元の場所: {source}\n- 抽出日: {date.today().isoformat()}",
+    ]
+    for heading, body in sections:
+        if heading:
+            text.append(f"## {heading}")
+        text.append(body.strip())
+    output.parent.mkdir(parents=True, exist_ok=True)
+    content = "\n\n".join(text).rstrip() + "\n"
+    if force:
+        # 派生物が原本へのハードリンク等でも、原本を書き換えない。
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output.parent, delete=False
+        ) as temp:
+            temp_path = Path(temp.name)
+            try:
+                temp.write(content)
+                temp.close()
+                os.replace(temp_path, output)
+            finally:
+                temp_path.unlink(missing_ok=True)
+    else:
+        with output.open("x", encoding="utf-8") as file:
+            file.write(content)
+    print(f"抽出テキストを書きました: {output}")
+    if len(re.sub(r"\s+", "", "".join(body for _, body in sections))) < 10:
+        print("警告: 抽出本文が少なすぎます。スキャンPDFなど、OCR が必要な可能性があります", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llm_wiki.py", description="llm-wiki 同梱CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1430,7 +1619,20 @@ def main(argv: list[str] | None = None) -> int:
     p_refs.add_argument("terms", nargs="+", help="ページ名・台帳ID・資料名などの検索語（複数可）")
     p_refs.add_argument("--json", action="store_true", help="JSONで出力する")
 
+    p_extract = sub.add_parser("extract", help="PDF・Office 文書からテキストを抽出する")
+    p_extract.add_argument("root", help="ナレッジフォルダ")
+    p_extract.add_argument("source", help="資料ファイル")
+    p_extract.add_argument("--id", required=True, help="台帳ID")
+    p_extract.add_argument("--force", action="store_true", help="既存の抽出テキストへの上書きを明示する")
+
     args = parser.parse_args(argv)
+    if args.command == "extract":
+        try:
+            return extract_source(Path(args.root), Path(args.source), args.id, args.force)
+        except (OSError, ValueError, KeyError, IndexError, StopIteration, RuntimeError,
+                ET.ParseError, zipfile.BadZipFile, subprocess.CalledProcessError) as exc:
+            print(f"エラー: 抽出に失敗しました（{exc}）", file=sys.stderr)
+            return 2
     if args.command == "check-sources":
         try:
             return check_sources(Path(args.root), args.online, args.timeout)
