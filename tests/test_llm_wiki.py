@@ -49,6 +49,188 @@ def make_wiki(base: Path) -> Path:
     return base
 
 
+class ConvertLinksTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = make_wiki(Path(self.tmp.name))
+
+    def run_convert(self, to, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = llm_wiki.main(["convert-links", str(self.base), "--to", to, *args])
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_preview_and_write_roundtrip(self):
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                  for p in self.base.rglob("*") if p.is_file()}
+        code, diff, errors = self.run_convert("markdown")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn("--- a/wiki/index.md", diff)
+        self.assertIn("+[概念A](concepts/概念A.md) を参照。", diff)
+        self.assertIn("+- link_style: markdown", diff)
+        self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                                  for p in self.base.rglob("*") if p.is_file()})
+        self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+        self.assertIn("link_style: markdown", (self.base / "SCHEMA.md").read_text())
+        self.assertIn("[overview](../overview.md)",
+                      (self.base / "wiki/concepts/概念A.md").read_text())
+        self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+        self.assertEqual({p: data for p, (data, _) in before.items()},
+                         {p: p.read_bytes() for p in before})
+
+    def test_alias_display_heading_and_encoding(self):
+        write(self.base / "wiki/entities/認証 トークン(旧).md",
+              "---\naliases: [token, 旧認証]\n---\n# 認証\n## More Details\n")
+        log = self.base / "wiki/log.md"
+        write(log, "[[token]] [[旧認証#More Details|保管の注意]]\n")
+        self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+        self.assertEqual(log.read_text(),
+                         "[token](entities/認証%20トークン%28旧%29.md) "
+                         "[保管の注意](entities/認証%20トークン%28旧%29.md#more-details)\n")
+        self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+        self.assertEqual(log.read_text(),
+                         "[[認証 トークン(旧)|token]] [[認証 トークン(旧)#more-details|保管の注意]]\n")
+
+    def test_preserve_code_and_non_page_links(self):
+        log = self.base / "wiki/log.md"
+        protected = (
+            "`[[概念A]]` ``[A](concepts/概念A.md)``\n"
+            "````md\n```\n[[概念A]] [A](concepts/概念A.md)\n````\n"
+            "~~~\n[[概念A]] [A](concepts/概念A.md)\n~~~\n"
+            "> ```md\n> [[概念A]] [A](concepts/概念A.md)\n> ```\n"
+            "`複数行\n[[概念A]] [A](concepts/概念A.md)`\n"
+            "\n    [[概念A]] [A](concepts/概念A.md)\n\n"
+            "[web](https://example.test/a.md) [S-001](../sources.md#s-001) "
+            "[raw](../raw/S-001-a.md) [extract](../raw/extracts/example.md)\n"
+            "![A](concepts/概念A.md) ![[概念A]]\n"
+        )
+        write(log, protected + "[[概念A]]\n")
+        self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+        self.assertEqual(log.read_text(), protected + "[概念A](concepts/概念A.md)\n")
+        self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+        self.assertEqual(log.read_text(), protected + "[[概念A]]\n")
+
+    def test_unclosed_fence_ends_with_blockquote(self):
+        log = self.base / "wiki/log.md"
+        for protected, prefix in (
+            ("> ```md\n> [[overview]] [overview](overview.md)\n", ""),
+            ("> ~~~\n> [[overview]] [overview](overview.md)\n\n", ""),
+            ("> > ```\n> > [[overview]] [overview](overview.md)\n", "> "),
+            ("> ```\n> [[overview]] [overview](overview.md)\n\n", "> "),
+        ):
+            with self.subTest(protected=protected, prefix=prefix):
+                write(log, protected + prefix + "[[overview]]\n")
+                self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+                self.assertEqual(log.read_text(), protected + prefix + "[overview](overview.md)\n")
+                self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+                self.assertEqual(log.read_text(), protected + prefix + "[[overview]]\n")
+
+    def test_inline_code_does_not_cross_blank_paragraph_boundary(self):
+        log = self.base / "wiki/log.md"
+        for blank_line in ("\n", " \t\n", ">\n"):
+            with self.subTest(blank_line=blank_line):
+                prefix = "> " if blank_line.startswith(">") else ""
+                before = prefix + "unmatched `\n" + blank_line
+                after = " ` unmatched\n"
+                write(log, before + prefix + "[[overview]]" + after)
+                self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+                self.assertEqual(log.read_text(), before + prefix + "[overview](overview.md)" + after)
+                self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+                self.assertEqual(log.read_text(), before + prefix + "[[overview]]" + after)
+
+    def test_unresolved_and_ambiguous_links(self):
+        log = self.base / "wiki/log.md"
+        write(self.base / "wiki/entities/duplicate.md", "---\naliases:\n  - 概念A\n---\n")
+        write(log, "[[未作成]] [[概念A]] [[overview#missing]] [[overview]]\n")
+        code, _, errors = self.run_convert("markdown", "--write")
+        self.assertEqual(code, 1)
+        for item in ("未変換: 5件", "wiki/log.md:1", "[[未作成]]", "曖昧", "見出しが無い"):
+            self.assertIn(item, errors)
+        self.assertEqual(log.read_text(),
+                         "[[未作成]] [[概念A]] [[overview#missing]] [overview](overview.md)\n")
+        write(log, "[missing](absent.md) [ambiguous](concepts/概念A.md)\n")
+        code, _, errors = self.run_convert("wikilink", "--write")
+        self.assertEqual(code, 1)
+        self.assertIn("absent.md", errors)
+        self.assertIn("曖昧", errors)
+        self.assertEqual(log.read_text(), "[missing](absent.md) [ambiguous](concepts/概念A.md)\n")
+
+    def test_preserve_indented_code_in_lists_and_quotes(self):
+        log = self.base / "wiki/log.md"
+        for prefix, indent in (("- item\n\n", "      "),
+                               ("10. item\n\n", "        "),
+                               ("> paragraph\n>\n", ">     "),
+                               ("> - item\n>\n", ">       "),
+                               ("- outer\n  - inner\n\n", "        ")):
+            with self.subTest(prefix=prefix):
+                protected = prefix + indent + "[[overview]] [overview](overview.md)\n" + indent + "- [[overview]]\n\n"
+                write(log, protected + "[[overview]]\n")
+                self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+                self.assertEqual(log.read_text(), protected + "[overview](overview.md)\n")
+                self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+                self.assertEqual(log.read_text(), protected + "[[overview]]\n")
+        write(log, "- item\n\n  [[overview]]\n\n> [[overview]]\n")
+        self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+        self.assertEqual(log.read_text(), "- item\n\n  [overview](overview.md)\n\n> [overview](overview.md)\n")
+
+    def test_table_display_separator_roundtrip(self):
+        log = self.base / "wiki/log.md"
+        before = ("| [label](overview.md) | Other |\n| --- | --- |\n"
+                  "| [shown](overview.md) | [overview](overview.md) |\n\n"
+                  "Name | Other\n--- | ---\n[shown](overview.md) | text\n"
+                  "[single](overview.md)\n\n"
+                  "[shown](overview.md)\n")
+        write(log, before)
+        self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+        self.assertEqual(log.read_text(),
+                         "| [[overview\\|label]] | Other |\n| --- | --- |\n"
+                         "| [[overview\\|shown]] | [[overview]] |\n\n"
+                         "Name | Other\n--- | ---\n[[overview\\|shown]] | text\n"
+                         "[[overview\\|single]]\n\n"
+                         "[[overview|shown]]\n")
+        self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+        self.assertEqual(log.read_text(), before)
+
+    def test_heading_with_inline_code(self):
+        write(self.base / "wiki/overview.md", "# 概要\n\n## Use `foo`\n\n## Use `foo`\n")
+        log = self.base / "wiki/log.md"
+        write(log, "[[overview#Use foo|first]] [[overview#use-foo-1|second]]\n")
+        self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+        self.assertEqual(log.read_text(), "[first](overview.md#use-foo) [second](overview.md#use-foo-1)\n")
+        self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+        self.assertEqual(log.read_text(), "[[overview#use-foo|first]] [[overview#use-foo-1|second]]\n")
+
+    def test_reference_destination_with_spaces(self):
+        write(self.base / "wiki/認証 トークン.md", "# 認証\n")
+        log = self.base / "wiki/log.md"
+        definition = "\n[id]: <認証 トークン.md>\n"
+        write(log, "[label][id] [id][] [id]\n" + definition)
+        self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+        self.assertEqual(log.read_text(), "[[認証 トークン|label]] [[認証 トークン|id]] [[認証 トークン|id]]\n" + definition)
+        missing = "[label][id]\n\n[id]: <存在しない ページ.md>\n"
+        write(log, missing)
+        code, _, errors = self.run_convert("wikilink", "--write")
+        self.assertEqual(code, 1)
+        self.assertIn("wiki/log.md:1 [label][id]", errors)
+        self.assertEqual(log.read_text(), missing)
+
+    def test_missing_schema_setting_and_invalid_input(self):
+        schema = self.base / "SCHEMA.md"
+        write(schema, "# 作法\n")
+        code, diff, errors = self.run_convert("markdown")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn("+- link_style: markdown", diff)
+        self.assertEqual(schema.read_text(), "# 作法\n")
+        self.assertEqual(self.run_convert("markdown", "--write")[0], 0)
+        self.assertEqual(schema.read_text(), "# 作法\n\n- link_style: markdown\n")
+        write(schema, "# 作法\n\n- テーマ: 認証\n- 既存ルール\n\n## タグ一覧\n\n- 認証\n")
+        self.assertEqual(self.run_convert("wikilink", "--write")[0], 0)
+        self.assertEqual(schema.read_text(), "# 作法\n\n- テーマ: 認証\n- link_style: wikilink\n- 既存ルール\n\n## タグ一覧\n\n- 認証\n")
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(llm_wiki.main(["convert-links", str(self.base / "absent"),
+                                            "--to", "markdown"]), 2)
+
 class CheckSourcesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

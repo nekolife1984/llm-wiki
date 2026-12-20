@@ -233,6 +233,7 @@ PDF・Office 文書は通常、原本を reference し、元の場所を台帳�
 
 ページが増えるほど変換の手間が増えるため、共有・公開の開始や読む環境の変更を見直しの機会とする。
 ユーザーが変換を指示した場合にだけ、[変換手順](references/workflow.md#リンク形式の変更) に従って既存ページのリンクを変換し、lint で確認する。
+同梱の `scripts/llm_wiki.py convert-links <ナレッジフォルダ> --to <形式>` で差分と未変換リンクを確認できる。`--write` を明示すると変換結果と SCHEMA.md の link_style 設定を保存する（未指定なら追記）。
 
 ## 削除（delete）
 

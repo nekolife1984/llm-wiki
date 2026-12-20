@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import difflib
 import fnmatch
 import hashlib
 import http.client
@@ -34,7 +35,7 @@ LEDGER_ID_RE = re.compile(r"^## (S-\d+)\s*$")
 FIELD_RE = re.compile(r"^- ([^:：]+)[:：]\s*(.*)$")
 WIKILINK_RE = re.compile(r"(?<!!)\[\[([^\]]+)\]\]")
 MD_LINK_RE = re.compile(r"(?<!!)\[([^\]]*)\]\(([^)]+)\)")
-REF_DEF_RE = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(\S+)", re.MULTILINE)
+REF_DEF_RE = re.compile(r"^[ \t]{0,3}\[([^\]]+)\]:\s*(<[^<>\n]+>|\S+)", re.MULTILINE)
 REF_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\[([^\]]*)\]")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 HASH_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
@@ -45,46 +46,78 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
-def strip_code(text: str) -> str:
-    """コードブロックとインラインコードを除く（行数は保つ）。"""
+def strip_code(text: str, *, preserve_offsets: bool = False, inline: bool = True) -> str:
+    """コードブロックと、既定ではインラインコードを除く（行数は保つ）。"""
     out = []
+
+    def blank(value: str) -> str:
+        return " " * len(value) if preserve_offsets else ""
+
     in_fence = False
     fence_marker = ""
+    fence_quote_depth = 0
     prev_blank = True
-    in_list = False
+    list_indents: list[int] = []
+    quote_depth = 0
     in_indented_code = False
     for line in text.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            marker = stripped[:3]
-            if not in_fence:
-                in_fence, fence_marker = True, marker
-            elif marker == fence_marker:
-                in_fence = False
-            out.append("")
-            continue
-        if in_fence:
-            out.append("")
-            continue
-        if not line.strip():
+        content = line.expandtabs(4)
+        depth = 0
+        while (prefix := re.match(r"^ {0,3}> ?", content)):
+            content = content[prefix.end():]
+            depth += 1
+        if in_fence and depth < fence_quote_depth:
+            in_fence = False
+        if depth != quote_depth and content.strip():
+            list_indents.clear()
             prev_blank = True
-            out.append("")
+            in_indented_code = False
+            quote_depth = depth
+        if not content.strip():
+            prev_blank = True
+            out.append(blank(line))
             continue
-        indent = len(line) - len(line.lstrip(" "))
-        is_list = bool(re.match(r"\s*([-*+]|\d+[.)])\s", line))
-        if indent >= 4 and not is_list and not in_list and (prev_blank or in_indented_code):
+        indent = len(content) - len(content.lstrip(" "))
+        while list_indents and indent < list_indents[-1]:
+            list_indents.pop()
+        base_indent = list_indents[-1] if list_indents else 0
+        if not in_fence and indent >= base_indent + 4 and (prev_blank or in_indented_code):
             in_indented_code = True
             prev_blank = False
-            out.append("")
+            out.append(blank(line))
             continue
         in_indented_code = False
-        if is_list:
-            in_list = True
-        elif indent == 0:
-            in_list = False
+        item = re.match(r" *([-*+]|\d{1,9}[.)])( +)", content)
+        if not in_fence and item and indent < base_indent + 4:
+            padding = len(item.group(2))
+            list_indents.append(item.end() if padding <= 4 else item.end(1) + 1)
+            if padding > 4:
+                in_indented_code = True
+                prev_blank = False
+                out.append(blank(line))
+                continue
+            content = content[item.end():]
+        stripped = content.lstrip()
+        fence = re.match(r"(`{3,}|~{3,})(.*)$", stripped)
+        if fence:
+            marker = fence.group(1)
+            if not in_fence:
+                in_fence, fence_marker = True, marker
+                fence_quote_depth = depth
+            elif marker.startswith(fence_marker) and not fence.group(2).strip():
+                in_fence = False
+            out.append(blank(line))
+            continue
+        if in_fence:
+            out.append(blank(line))
+            continue
         prev_blank = False
-        out.append(re.sub(r"`[^`]*`", "", line))
-    return "\n".join(out)
+        out.append(line)
+    if not inline:
+        return "\n".join(out)
+    return re.sub(r"(?<!`)(`+)(?!`)(?:(?!\n[^\S\n]*\n).)*?(?<!`)\1(?!`)",
+                  lambda m: "\n".join(blank(part) for part in m.group().split("\n")),
+                  "\n".join(out), flags=re.DOTALL)
 
 
 def slugify(heading: str) -> str:
@@ -96,7 +129,7 @@ def slugify(heading: str) -> str:
 def headings_of(text: str) -> set[str]:
     anchors: set[str] = set()
     counts: dict[str, int] = defaultdict(int)
-    for line in strip_code(text).splitlines():
+    for line in strip_code(text, inline=False).splitlines():
         m = HEADING_RE.match(line)
         if not m:
             continue
@@ -116,59 +149,62 @@ def anchor_ok(anchor: str, anchors: set[str]) -> bool:
 
 
 class Link:
-    def __init__(self, source: Path, line: int, kind: str, target: str, anchor: str = ""):
+    def __init__(self, source: Path, line: int, kind: str, target: str, anchor: str = "",
+                 display: str | None = None, span: tuple[int, int] = (0, 0)):
         self.source = source
         self.line = line
         self.kind = kind  # wikilink / markdown
         self.target = target
         self.anchor = anchor
+        self.display = display
+        self.span = span
 
 
 def extract_links(path: Path, text: str) -> list[Link]:
-    clean = strip_code(text)
+    clean = strip_code(text, preserve_offsets=True)
     links: list[Link] = []
     ref_defs = {m.group(1).strip().lower(): m.group(2) for m in REF_DEF_RE.finditer(clean) if not m.group(1).strip().startswith("^")}
+    original_lines = text.splitlines()
     for lineno, line in enumerate(clean.splitlines(), 1):
+        original = original_lines[lineno - 1]
+        occupied = [m.span() for m in re.finditer(
+            r"!\[\[[^\]]+\]\]|!\[[^\]]*\](?:\([^)]*\)|\[[^\]]*\])?", line)]
+
         for m in WIKILINK_RE.finditer(line):
-            inner = m.group(1)
-            target = re.split(r"\\?\|", inner, maxsplit=1)[0].strip()
-            if "#" in target:
-                name, anchor = target.split("#", 1)
-            else:
-                name, anchor = target, ""
-            links.append(Link(path, lineno, "wikilink", name.strip(), anchor.strip()))
-        for m in MD_LINK_RE.finditer(line):
-            dest = m.group(2).strip()
-            if dest.startswith("<") and ">" in dest:
-                dest = dest[1 : dest.index(">")]
-            else:
-                dest = dest.split()[0] if dest.split() else ""
-            if "#" in dest:
-                target, anchor = dest.split("#", 1)
-            else:
-                target, anchor = dest, ""
-            links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
-        for m in REF_LINK_RE.finditer(line):
-            label = (m.group(2) or m.group(1)).strip().lower()
-            dest = ref_defs.get(label)
-            if not dest:
+            if m.start() and line[m.start() - 1] == "\\":
                 continue
-            if "#" in dest:
-                target, anchor = dest.split("#", 1)
-            else:
-                target, anchor = dest, ""
-            links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
-        if REF_DEF_RE.match(line):
-            continue
-        for m in re.finditer(r"(?<!!)\[([^\]]+)\](?![\[(])", line):
-            label = m.group(1).strip()
-            if label.lower() in ref_defs and label.lower() not in ("x", "") and not label.startswith("^"):
-                dest = ref_defs[label.lower()]
-                if "#" in dest:
-                    target, anchor = dest.split("#", 1)
+            if any(m.start() < end and start < m.end() for start, end in occupied):
+                continue
+            parts = re.split(r"\\?\|", original[m.start(1):m.end(1)], maxsplit=1)
+            name, _, anchor = parts[0].partition("#")
+            display = parts[1] if len(parts) == 2 else None
+            links.append(Link(path, lineno, "wikilink", name.strip(), anchor.strip(), display, m.span()))
+            occupied.append(m.span())
+        for pattern in (MD_LINK_RE, REF_LINK_RE, re.compile(r"(?<!!)\[([^\]]+)\](?![\[(])")):
+            if pattern is not MD_LINK_RE and REF_DEF_RE.match(line):
+                continue
+            for m in pattern.finditer(line):
+                if any(m.start() < end and start < m.end() for start, end in occupied):
+                    continue
+                if pattern is MD_LINK_RE:
+                    dest = m.group(2).strip()
                 else:
-                    target, anchor = dest, ""
-                links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor)))
+                    label = m.group(1)
+                    if pattern is REF_LINK_RE:
+                        label = m.group(2) or label
+                    label = label.strip().lower()
+                    if label not in ref_defs or label.startswith("^"):
+                        continue
+                    if pattern is not REF_LINK_RE and label in ("x", ""):
+                        continue
+                    dest = ref_defs[label]
+                if dest.startswith("<") and ">" in dest:
+                    dest = dest[1:dest.index(">")]
+                else:
+                    dest = dest.split()[0] if dest.split() else ""
+                target, _, anchor = dest.partition("#")
+                links.append(Link(path, lineno, "markdown", unquote(target), unquote(anchor), original[m.start(1):m.end(1)], m.span()))
+                occupied.append(m.span())
     return links
 
 
@@ -326,8 +362,8 @@ def _clean_tag(value: str) -> str:
     return value.strip("`").strip()
 
 
-def parse_frontmatter_tags(text: str) -> list[str]:
-    """先頭フロントマターの tags を、ブロック形式・インライン形式の両方で読む。
+def parse_frontmatter_tags(text: str, field: str = "tags") -> list[str]:
+    """先頭フロントマターのリスト項目を、ブロック形式・インライン形式の両方で読む。
 
     フロントマターは任意で形式検証もしないため、読めない形は単に拾わない。
     同じページ内の重複は1件として数える。
@@ -340,7 +376,7 @@ def parse_frontmatter_tags(text: str) -> list[str]:
     tags: list[str] = []
     in_tags = False
     for line in text[3:end].splitlines():
-        m = re.match(r"^tags\s*:\s*(.*)$", line)
+        m = re.match(rf"^{re.escape(field)}\s*:\s*(.*)$", line)
         if m:
             in_tags = True
             rest = re.split(r"\s+#", m.group(1).strip(), maxsplit=1)[0].strip()
@@ -408,6 +444,150 @@ def parse_schema_tags(text: str) -> set[str]:
     return tags
 
 
+def page_names(texts: dict[Path, str]) -> dict[str, list[Path]]:
+    names: dict[str, list[Path]] = defaultdict(list)
+    for path, text in texts.items():
+        for name in dict.fromkeys([path.stem, *parse_frontmatter_tags(text, "aliases")]):
+            names[name].append(path)
+    return names
+
+
+def table_rows(text: str) -> set[int]:
+    """Return zero-based line numbers of Markdown table headers and body rows."""
+    rows = set()
+    lines = [re.sub(r"^(?: {0,3}> ?)+", "", line)
+             for line in strip_code(text, preserve_offsets=True).splitlines()]
+    delimiter = re.compile(r"\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*")
+    in_table = False
+    for index, line in enumerate(lines):
+        if index and "|" in lines[index - 1] and delimiter.fullmatch(line):
+            rows.add(index - 1)
+            in_table = True
+        elif in_table and line.strip() and not re.match(r"\s*(?:#{1,6}\s|[-+*]\s|\d+[.)]\s)", line):
+            rows.add(index)
+        else:
+            in_table = False
+    return rows
+
+
+def convert_links(root: Path, to: str, write: bool = False) -> int:
+    root = root.resolve()
+    wiki = root / "wiki"
+    if not wiki.is_dir():
+        raise ValueError(f"wiki/ が無い: {root}")
+    # 改行や無関係な文字を維持するため、置換前の本文をそのまま読む。
+    texts = {p: p.read_bytes().decode("utf-8") for p in sorted(wiki.rglob("*.md"))
+             if p.is_file() and p.resolve().is_relative_to(wiki)}
+    names = page_names(texts)
+    anchors = {p: headings_of(t) for p, t in texts.items()}
+    resolved_pages = {p.resolve(): p for p in texts}
+    changes = {}
+    unresolved = []
+    for path, text in texts.items():
+        lines = text.splitlines(keepends=True)
+        replacements = defaultdict(list)
+        tables = table_rows(text)
+        for link in extract_links(path, text):
+            if link.kind == to:
+                continue
+            start, end = link.span
+            original = lines[link.line - 1][start:end]
+            if link.kind == "wikilink":
+                targets = names.get(link.target, []) if link.target else [path]
+            else:
+                dest = link.target
+                if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", dest) or dest.startswith("//"):
+                    continue
+                resolved = (path.parent / dest).resolve() if dest else path.resolve()
+                if dest and (not resolved.is_relative_to(wiki) or resolved.suffix != ".md"):
+                    continue
+                if not dest and not link.anchor:
+                    continue
+                targets = [resolved_pages[resolved]] if resolved in resolved_pages else []
+            reason = ""
+            if len(targets) != 1:
+                reason = "ページが無い" if not targets else "リンク先が曖昧"
+            else:
+                target = targets[0]
+                if link.anchor and not anchor_ok(link.anchor, anchors[target]):
+                    reason = "見出しが無い"
+                elif to == "wikilink" and names[target.stem] != [target]:
+                    reason = "ページ名が曖昧"
+            if reason:
+                unresolved.append(f"{path.relative_to(root)}:{link.line} {original} — {reason}")
+                continue
+            display = link.display if link.display is not None else link.target or link.anchor
+            if to == "markdown":
+                relative = os.path.relpath(target, path.parent).replace(os.sep, "/")
+                # 日本語を残し、URL の特殊文字だけエンコードする。
+                dest = encode_link_path(relative)
+                if link.anchor:
+                    anchor = slugify(unquote(link.anchor))
+                    dest += "#" + encode_link_path(anchor)
+                label = display.replace("[", "\\[").replace("]", "\\]")
+                replacement = f"[{label}]({dest})"
+            else:
+                if any(char in target.stem for char in "#|[]") or "]" in display:
+                    unresolved.append(f"{path.relative_to(root)}:{link.line} {original} — wikilink で表記できない")
+                    continue
+                name = target.stem + ("#" + link.anchor if link.anchor else "")
+                separator = r"\|" if link.line - 1 in tables else "|"
+                replacement = f"[[{name}]]" if display == target.stem else f"[[{name}{separator}{display}]]"
+            replacements[link.line - 1].append((start, end, replacement))
+        for lineno, edits in replacements.items():
+            for start, end, replacement in sorted(edits, reverse=True):
+                lines[lineno] = lines[lineno][:start] + replacement + lines[lineno][end:]
+        updated = "".join(lines)
+        if updated != text:
+            changes[path] = (text, updated)
+
+    schema = root / "SCHEMA.md"
+    if schema.is_file() and schema.resolve().is_relative_to(root):
+        before = schema.read_bytes().decode("utf-8")
+        after, count = re.subn(r"""(?m)^([ \t]*(?:-\s+)?link_style:[ \t]*['"`]?)(wikilink|markdown)\b""",
+                               lambda m: m.group(1) + to, before)
+        if not count:
+            newline = "\r\n" if "\r\n" in before else "\n"
+            setting = f"- link_style: {to}{newline}"
+            theme = re.search(r"(?m)^- テーマ:.*(?:\n|$)", before)
+            section = re.search(r"(?m)^##\s", before)
+            if theme:
+                pos = theme.end()
+                after = before[:pos] + ("" if before[:pos].endswith("\n") else newline) + setting + before[pos:]
+            elif section:
+                pos = section.start()
+                after = before[:pos] + setting + newline + before[pos:]
+            else:
+                separator = "" if not before or before.endswith(newline * 2) else (
+                    newline if before.endswith(newline) else newline * 2)
+                after = before + separator + setting
+            count = 1
+        if before != after:
+            changes[schema] = (before, after)
+    else:
+        count = 0
+    if not count:
+        print("SCHEMA.md: link_style の設定が見つかりません", file=sys.stderr)
+
+    for path, (before, after) in changes.items():
+        relative = str(path.relative_to(root))
+        if write:
+            path.write_bytes(after.encode("utf-8"))
+        else:
+            for line in difflib.unified_diff(before.splitlines(), after.splitlines(),
+                                             f"a/{relative}", f"b/{relative}", lineterm=""):
+                print(line)
+    if unresolved:
+        print(f"未変換: {len(unresolved)}件", file=sys.stderr)
+        for item in unresolved:
+            print(item, file=sys.stderr)
+    return 1 if unresolved else 0
+
+
+def encode_link_path(value: str) -> str:
+    return re.sub(r"[\x00-\x7f]+", lambda m: quote(m.group(), safe="/"), value)
+
+
 def lint(root: Path) -> dict[str, list[str]]:
     root = root.resolve()
     findings: dict[str, list[str]] = {c: [] for c in CATEGORIES}
@@ -426,6 +606,7 @@ def lint(root: Path) -> dict[str, list[str]]:
             findings["ページ名の重複"].append(f"{stem}: {rels}")
 
     texts = {p: read_text(p) for p in pages}
+    names = page_names(texts)
     anchors = {p: headings_of(t) for p, t in texts.items()}
     all_links: list[Link] = []
     for p in pages:
@@ -465,7 +646,7 @@ def lint(root: Path) -> dict[str, list[str]]:
                 if link.anchor and not anchor_ok(link.anchor, anchors[link.source]):
                     findings["リンク切れ"].append(f"{src_rel} 見出し #{link.anchor} が無い")
                 continue
-            targets = by_stem.get(link.target, [])
+            targets = names.get(link.target, [])
             if not targets:
                 findings["未作成ページ候補・意図の要確認"].append(
                     f"{src_rel} [[{link.target}]] のページが無い"
@@ -1574,6 +1755,11 @@ def main(argv: list[str] | None = None) -> int:
         "--strict", action="store_true", help="指摘があれば終了コード1にする（既定は常に0）"
     )
 
+    p_convert = sub.add_parser("convert-links", help="wiki のページリンク形式を変換する（既定は差分表示）")
+    p_convert.add_argument("root", help="ナレッジフォルダ")
+    p_convert.add_argument("--to", required=True, choices=["wikilink", "markdown"])
+    p_convert.add_argument("--write", action="store_true", help="変換結果を書き込む")
+
     p_check = sub.add_parser("check-sources", help="取り込み元の更新を調べる（読み取り専用）")
     p_check.add_argument("root", help="ナレッジフォルダ")
     p_check.add_argument("--online", action="store_true", help="URLへのアクセスを許可する")
@@ -1636,6 +1822,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check-sources":
         try:
             return check_sources(Path(args.root), args.online, args.timeout)
+        except (OSError, ValueError) as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 2
+    if args.command == "convert-links":
+        try:
+            return convert_links(Path(args.root), args.to, args.write)
         except (OSError, ValueError) as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             return 2
