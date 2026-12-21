@@ -4,7 +4,16 @@ Karpathy の LLM Wiki パターンでナレッジベースを育てるスキル�
 資料を copy / reference / extract の3方式で管理し、出典台帳から元の場所を辿れるようにします。
 トピック単位の wiki ページを SCHEMA.md で選んだリンク形式でつないで蓄積します。
 
-厳密なスキーマ検証・候補ステージング・graph生成・検証ゲートを持つ [wiki-forge](https://github.com/nekolife1984/wiki-forge) とは別方式で、こちらは LLM が直接ページを育てる軽い方式です。
+厳密なスキーマ検証・候補ステージング・graph生成・検証ゲートを持つ方式とは別方式で、こちらは LLM が直接ページを育てる軽い方式です。
+
+## インストール
+
+```bash
+npx skills add nekolife1984/llm-wiki --skill llm-wiki
+```
+
+スキル本体（SKILL.md）、参照文書（references/）、同梱CLI（scripts/llm_wiki.py）がまとめて導入されます。
+同梱CLIは Python 標準ライブラリのみで動くため、追加のインストールは不要です。
 
 ## 構成
 
@@ -157,3 +166,7 @@ reference 先の不存在、マニフェストのリンク切れやファイル�
 個人情報・秘密情報の完全削除では履歴より完全な消去を優先し、raw・抽出テキスト・マニフェスト・ページ・log・台帳まで検索して洗い出し、消した内容自体は記録に残しません。台帳にはIDと「完全削除済み」の墓標だけを残します。
 参照元の洗い出しは同梱スクリプトの `refs` でも実行できます（読み取り専用で、一致した行の本文は出しません）。自動削除はしません。
 手順は [削除（delete）の詳細](skills/llm-wiki/references/workflow.md#削除deleteの詳細)、流れの例は [削除の手順例](examples/delete-examples.md) を参照してください。
+
+## ライセンス
+
+[MIT License](LICENSE)
