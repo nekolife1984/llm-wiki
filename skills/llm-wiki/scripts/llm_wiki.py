@@ -920,6 +920,8 @@ def lint(root: Path) -> dict[str, list[str]]:
                         findings["未確認"].append(f"{r.sid} {row['path']} ハッシュ不明のため未確認")
 
         # コード由来の鮮度
+        if "リビジョン" in r.fields:
+            findings["未確認"].append(f"{r.sid} SVNのリビジョンとの鮮度を確認できない")
         commit = r.field("対象コミット")
         if commit:
             cm = re.search(r"\b([0-9a-fA-F]{7,40})\b", commit)
@@ -1427,7 +1429,7 @@ def next_id(root: Path) -> str:
 
 
 def search_ledger(root: Path, query: str) -> list[dict]:
-    """ID（完全一致）・タイトル・元の場所（部分一致、大文字小文字を区別しない）で記録を抜き出す。"""
+    """ID（完全一致）・タイトル・元の場所・元のURL・リポジトリURL（部分一致、大文字小文字を区別しない）で記録を抜き出す。"""
     if not root.is_dir():
         raise ValueError(f"ナレッジフォルダが見つからない: {root}")
     q = query.strip().lower()
@@ -1440,6 +1442,8 @@ def search_ledger(root: Path, query: str) -> list[dict]:
                 q == record.sid.lower()
                 or q in record.field("タイトル").lower()
                 or q in record.field("元の場所").lower()
+                or q in record.field("元のURL").lower()
+                or q in record.field("リポジトリURL").lower()
             ):
                 hits.append({
                     "id": record.sid,
@@ -1854,9 +1858,9 @@ def main(argv: list[str] | None = None) -> int:
     p_next = sub.add_parser("next-id", help="台帳の次のIDを返す（読み取り専用）")
     p_next.add_argument("root", nargs="?", default=".", help="ナレッジフォルダ（既定: カレント）")
 
-    p_search = sub.add_parser("ledger-search", help="台帳記録をID・タイトル・元の場所で抜き出す（読み取り専用）")
+    p_search = sub.add_parser("ledger-search", help="台帳記録をID・タイトル・元の場所・元のURL・リポジトリURLで抜き出す（読み取り専用）")
     p_search.add_argument("root", help="ナレッジフォルダ")
-    p_search.add_argument("query", help="ID・タイトル・元の場所の検索語")
+    p_search.add_argument("query", help="ID・タイトル・元の場所・元のURL・リポジトリURLの検索語")
     p_search.add_argument("--json", action="store_true", help="JSONで出力する")
 
     p_refs = sub.add_parser("refs", help="検索語への参照を洗い出す（読み取り専用、行の本文は出さない）")
