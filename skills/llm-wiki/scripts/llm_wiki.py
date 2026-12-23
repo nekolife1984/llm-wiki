@@ -920,6 +920,8 @@ def lint(root: Path) -> dict[str, list[str]]:
                         findings["未確認"].append(f"{r.sid} {row['path']} ハッシュ不明のため未確認")
 
         # コード由来の鮮度
+        if "リビジョン" in r.fields:
+            findings["未確認"].append(f"{r.sid} SVNのリビジョンとの鮮度を確認できない")
         commit = r.field("対象コミット")
         if commit:
             cm = re.search(r"\b([0-9a-fA-F]{7,40})\b", commit)
@@ -1343,7 +1345,7 @@ def schema_template(link_style: str, theme: str) -> str:
 - 既定の分類は概念（wiki/concepts/）、実体（wiki/entities/）、統合見解（wiki/syntheses/）とする。分類はこのファイルで追加・変更してよい
 - ページ名（拡張子なしのファイル名）は wiki 全体で一意とする
 - 資料は copy / reference / extract の3方式で管理し、直下の sources.md と必要に応じて sources-*.md に資料単位で記録する
-- フォルダ・リポジトリは1件とし、ファイル単位の詳細は raw/manifests/ に置く
+- フォルダ・リポジトリは原則1件とし、ファイル単位の詳細は raw/manifests/ に置く
 - 台帳の分割の目安は各ファイル200件または2,000行とし、超過は lint で警告する
 - copy した資料は raw/ にID付きファイル名で保存し、書き換えない
 - 付随画像は raw/assets/、作り直せる抽出テキストは raw/extracts/ に置く。抽出テキストとマニフェストにも台帳IDを付ける
@@ -1351,7 +1353,7 @@ def schema_template(link_style: str, theme: str) -> str:
 - 検索用タグはフロントマターの任意項目 `tags` とし、分類を横断するテーマに1ページに5個程度まで（通常2〜5個）付ける。新しいタグの前に既存タグを検索して再利用を優先し、よく使うタグは末尾のタグ一覧へ記録する。別名・略称は `aliases` に入れ、分類と重複するだけのタグは付けない
 - 出典は既定では各ページ末尾に台帳IDへのリンクと根拠箇所（節・ページ番号など）を残す。フロントマターは任意とし、フロントマターだけに台帳IDと根拠箇所を残してもよい
 - フォルダ指定の取り込みでは資料を移動せず、マニフェストで変更と未取り込み範囲を照合する。部分取り込みは同じ版のIDで指定範囲の未取り込み部分（指定がなければ残り全て）を取り込む。inbox は設けない
-- ソースコードはコードの地図と意図を残す形で取り込み、コードの転載や関数仕様の写しはしない。秘密情報を含むファイルは読まず記録しない。台帳にはブランチ・対象コミット・取り込み範囲を記録する
+- ソースコードはコードの地図と意図を残す形で取り込み、コードの転載や関数仕様の写しはしない。秘密情報を含むファイルは読まず記録しない。台帳には版（Git のブランチと対象コミット、SVN の対象パスとリビジョン）・取り込み範囲を記録する
 - 構造・関係・流れが要のページや、デザイン・画面・動きなど画像の方が分かりやすい内容には、SVGの概念図を raw/assets/ に置いて代替テキスト付きで埋め込む。図はスライド化せず、具体例の絵より関係そのもの（器・部品・選別など）を描いて概念の動きを1枚で示す。動きは概念の核（振り分け、選別、付け外し、流れ、循環、境界、圧縮、ゲートなど）を示すためにSMILアニメーションで再現してよいが、静止状態でも意味が通る形にし、図だけに情報を置かない。デザイン見本など具体が本質の場合は画面モックでよく、動きが意味を持たないページは無理にアニメーション化しない。文章だけで十分なページでは省略する
 - 削除は種類で分ける。ページ削除は参照を直して記録し、資料の取り下げは台帳記録を残して状態を変え、台帳IDは再利用しない。個人情報・秘密情報の完全削除では内容を記録に残さない
 
@@ -1427,7 +1429,7 @@ def next_id(root: Path) -> str:
 
 
 def search_ledger(root: Path, query: str) -> list[dict]:
-    """ID（完全一致）・タイトル・元の場所（部分一致、大文字小文字を区別しない）で記録を抜き出す。"""
+    """ID（完全一致）・タイトル・元の場所・元のURL・リポジトリURL（部分一致、大文字小文字を区別しない）で記録を抜き出す。"""
     if not root.is_dir():
         raise ValueError(f"ナレッジフォルダが見つからない: {root}")
     q = query.strip().lower()
@@ -1440,6 +1442,8 @@ def search_ledger(root: Path, query: str) -> list[dict]:
                 q == record.sid.lower()
                 or q in record.field("タイトル").lower()
                 or q in record.field("元の場所").lower()
+                or q in record.field("元のURL").lower()
+                or q in record.field("リポジトリURL").lower()
             ):
                 hits.append({
                     "id": record.sid,
@@ -1854,9 +1858,9 @@ def main(argv: list[str] | None = None) -> int:
     p_next = sub.add_parser("next-id", help="台帳の次のIDを返す（読み取り専用）")
     p_next.add_argument("root", nargs="?", default=".", help="ナレッジフォルダ（既定: カレント）")
 
-    p_search = sub.add_parser("ledger-search", help="台帳記録をID・タイトル・元の場所で抜き出す（読み取り専用）")
+    p_search = sub.add_parser("ledger-search", help="台帳記録をID・タイトル・元の場所・元のURL・リポジトリURLで抜き出す（読み取り専用）")
     p_search.add_argument("root", help="ナレッジフォルダ")
-    p_search.add_argument("query", help="ID・タイトル・元の場所の検索語")
+    p_search.add_argument("query", help="ID・タイトル・元の場所・元のURL・リポジトリURLの検索語")
     p_search.add_argument("--json", action="store_true", help="JSONで出力する")
 
     p_refs = sub.add_parser("refs", help="検索語への参照を洗い出す（読み取り専用、行の本文は出さない）")

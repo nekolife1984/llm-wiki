@@ -928,6 +928,20 @@ class LintTest(unittest.TestCase):
         self.assertNotIn("node_modules", joined)
         self.assertTrue(any("鮮度" in x for x in findings["未確認"]))
 
+    def test_svn_revision_freshness_is_unconfirmed(self):
+        repo = Path(self.tmp.name) / "svn"
+        repo.mkdir()
+        for revision in ("1234", "trunk/a: 1234、trunk/b: 1235", "不明", ""):
+            with self.subTest(revision=revision):
+                write(
+                    self.base / "sources-svn.md",
+                    "# 出典台帳\n\n## S-002\n\n- 方式: reference\n"
+                    f"- 元の場所: {repo}\n- リビジョン: {revision}\n",
+                )
+                findings = llm_wiki.lint(self.base)
+                self.assertIn("S-002 SVNのリビジョンとの鮮度を確認できない", findings["未確認"])
+                self.assertEqual(findings["警告（コード由来ページの鮮度・消えたファイルに由来する記述）"], [])
+
     def test_footnote_and_indented_code(self):
         write(
             self.base / "wiki/concepts/概念A.md",
@@ -1076,6 +1090,30 @@ class ScanManifestTest(unittest.TestCase):
         self.assertEqual([h["id"] for h in llm_wiki.search_ledger(root, "認証")], ["S-002"])
         self.assertEqual([h["id"] for h in llm_wiki.search_ledger(root, "auth.md")], ["S-002"])
         self.assertEqual(llm_wiki.search_ledger(root, "存在しない"), [])
+
+    def test_ledger_search_remote_urls(self):
+        root = Path(self.tmp.name) / "wiki-urls"
+        write(
+            root / "sources.md",
+            "## S-001\n\n- タイトル: Git\n- 元の場所: /local/a\n"
+            "- 元のURL: https://git.example.test/Sales.git\n",
+        )
+        write(
+            root / "sources-archive.md",
+            "## S-002\n\n- タイトル: SVN\n- 元の場所: /local/b\n"
+            "- リポジトリURL: https://svn.example.test/Inventory\n",
+        )
+        for query, sid in (("https://git.example.test/Sales.git", "S-001"),
+                           ("sales.GIT", "S-001"), ("https://svn.example.test/Inventory", "S-002"),
+                           ("inventory", "S-002")):
+            with self.subTest(query=query):
+                self.assertEqual([h["id"] for h in llm_wiki.search_ledger(root, query)], [sid])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = llm_wiki.main(["ledger-search", str(root), "inventory"])
+        self.assertEqual(code, 0)
+        self.assertIn("## S-002", output.getvalue())
+        self.assertNotIn("## S-001", output.getvalue())
 
     def test_init_conflicts_create_nothing(self):
         root = Path(self.tmp.name) / "wiki2"
